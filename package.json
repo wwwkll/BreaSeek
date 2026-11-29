@@ -1,0 +1,48 @@
+{
+  "name": "@local/cog-1",
+  "version": "3.29.0",
+  "description": "BreaSeek: a DeepSeek Harness plugin that runs a second planner model (M2) alongside the writing model (M1).",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wwwkll/BreaSeek.git"
+  },
+  "type": "module",
+  "scripts": {
+    "setup": "node scripts/setup-chart-env.mjs",
+    "postinstall": "node scripts/setup-chart-env.mjs --postinstall"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src",
+    "scripts/setup-chart-env.mjs",
+    "tools/render_server.py",
+    "tools/chart_style.py",
+    "tools/sequence.py",
+    "tools/requirements-charts.txt",
+    "vendor",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}

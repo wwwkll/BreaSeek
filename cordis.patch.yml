@@ -1,0 +1,30 @@
+# COG-1 bundle: one Host plugin row that activates the orchestrator.
+#
+# Every field is optional; defaults live in src/config.ts and are validated at
+# activation. Model, reasoning effort and output length follow DSH's own model
+# settings: legacy plugin output-cap fields are ignored, even if configured.
+- insert:
+    - id: cog-1
+      name: '@local/cog-1'
+      config:
+        # The composer toggle decides per session whether orchestration runs, so
+        # the plugin stays loaded and does nothing for a turn the toggle did not
+        # arm.
+        enabled: true
+        # Subagent sessions never orchestrate: only the session the user drives
+        # shows the switch, and a delegated context has no user to operate it.
+        skipSubagents: true
+        # The composer switch is the only authority. Leave alwaysOn false; set it
+        # true only for a deliberate experiment, never for delivery.
+        alwaysOn: false
+        # The switch enables adaptive routing: simple tasks remain DIRECT.
+        # Opt into the legacy at-least-ASSISTED policy explicitly with true.
+        switchForcesOrchestration: false
+        # Append-only JSONL trace per session under cog-1/traces. On while the
+        # opening-part behaviour is being diagnosed: without it "the plugin never
+        # injected the section" and "it injected and M1 ignored it" look the same
+        # from the transcript. Revert to false before delivery.
+        trace: false
+        # Local traces are useful evidence, but they must not accumulate forever.
+        # 0 keeps them; 7 days is the delivery default.
+        traceRetentionDays: 7

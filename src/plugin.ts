@@ -1,0 +1,437 @@
+/**
+ * COG-1 Host plugin entry.
+ *
+ * This file is deliberately thin: it validates configuration, asks the workflow
+ * seam for a strategy, and wires generic surfaces around it. Replacing the
+ * orchestration itself means editing `src/workflows.ts`, not this file.
+ *
+ * Registered surfaces:
+ * 1. the dynamic `cog-1:executor` system-prompt section owned by the workflow;
+ * 2. the workflow's runtime observations;
+ * 3. `cog1_status` — the plan, gate, decisions and metrics;
+ * 4. `cog1_inspect` — the maintenance port: what is mounted, the switch state,
+ *    the invariant checks, and where each replaceable seam lives;
+ * 5. the `/cog1` command that the composer toggle drives.
+ *
+ * The user-visible answer still comes entirely from the native Agent Loop.
+ */
+import { Config, resolveConfig } from './config.ts'
+import { Orchestrator, RUNTIME_BUILD } from './orchestrator.ts'
+import { SerialOrchestrator } from './serial.ts'
+import { Tracer } from './trace.ts'
+import { describe, hydrate, isOn, requestFor, snapshot, subscribe } from './switch.ts'
+import { bindWorkflows, createWorkflow } from './workflows.ts'
+import type { Workflow } from './workflows.ts'
+import { inspect } from './diagnostics.ts'
+import type { ClientDiagnosis } from './diagnostics.ts'
+import { internalControl, textOf } from './util.ts'
+import { registerSvgFigureTool } from './figure.ts'
+import { registerChartTool } from './chart.ts'
+import { VisualDraftStore } from './visual-draft.ts'
+
+export const name = 'cog-1'
+export { Config }
+
+/**
+ * Services the plugin needs at activation.
+ * `commands` is required by the per-turn switch: without it `ctx.commands` is
+ * undefined and the composer toggle's `/cog1` calls resolve to nothing.
+ */
+export const inject = ['llm', 'systemPrompt', 'tools', 'commands']
+
+/** Section order: after the plan policy, before the team policy. */
+const SECTION_ORDER = 550
+
+/** This package's name: the Loader entry name and the Client boot-graph row id. */
+const CLIENT_PACKAGE = '@local/cog-1'
+
+/**
+ * Build stamp of the loaded Host half.
+ *
+ * Host-side plugin code is read once at process start, so "did my edit load?"
+ * is a real question with no visible answer otherwise. Bump this whenever the
+ * behaviour changes; `cog1_inspect` reports it.
+ */
+const BUILD = RUNTIME_BUILD
+
+/** The Client package that declares the composer slots this plugin registers into. */
+const CONVERSATION_PACKAGE = '@deepseek-ai/dsh-client-ui-conversation'
+
+/**
+ * Build a read-only tool that returns JSON.
+ * @param name - tool name.
+ * @param description - model-facing description.
+ * @param read - produces the payload.
+ * @returns a ToolDefinition accepted by `ctx.tools.register`.
+ */
+function jsonTool(
+  name: string,
+  description: string,
+  read: (agent: unknown) => unknown,
+): Record<string, unknown> {
+  return {
+    name,
+    description,
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: { type: 'string' },
+      render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value) }],
+    },
+    execute: async (_args: unknown, exec: { agent?: unknown }) => JSON.stringify(read(exec.agent), null, 2),
+  }
+}
+
+/**
+ * Activate COG-1.
+ * @param ctx - the plugin context.
+ * @param rawConfig - the validated Loader row configuration.
+ */
+export function apply(ctx: any, rawConfig: any): void {
+  const config = resolveConfig(rawConfig ?? {})
+
+  /** Diagnostics go to the Host log; the tools are the user-facing view. */
+  const log = (message: string, ...args: unknown[]): void => {
+    try {
+      if (config.debug) ctx.logger?.info?.(`cog-1: ${message}`, ...args)
+      else ctx.logger?.debug?.(`cog-1: ${message}`, ...args)
+    } catch {
+      /* logging must never break orchestration */
+    }
+  }
+
+  if (!config.enabled) {
+    log('disabled by configuration')
+    return
+  }
+
+  const tracer = new Tracer(config.trace, config.traceDir, config.traceRetentionDays)
+  // The composer switch is also the trace switch: a session BreaSeek never
+  // orchestrates must not grow a passive M1 transcript. `alwaysOn` experiments
+  // are intentionally traced without the toggle.
+  tracer.setSessionFilter((sessionId) => config.alwaysOn || isOn(sessionId))
+  bindWorkflows({ Orchestrator, SerialOrchestrator })
+  const workflow: Workflow | undefined = createWorkflow(config.mode, ctx, config, log, tracer)
+
+  if (workflow === undefined) {
+    log('mode=off: the session runs as a plain single model')
+    // Keep the baseline observable without planning, injecting or steering.
+    const observer = new Orchestrator(ctx, { ...config, enabled: false }, log, tracer)
+    ctx.effect(() => observer.attach(), 'cog-1: read-only baseline observations')
+  } else {
+    ctx.effect(() => workflow.attach(), `cog-1: ${workflow.name} observations`)
+
+    ctx.effect(() => ctx.systemPrompt.section({
+      name: 'cog-1:executor',
+      order: SECTION_ORDER,
+      text: (context: { agent?: unknown }) => {
+        if (context.agent === undefined) return ''
+        try { return workflow.sectionText(context.agent) } catch { return '' }
+      },
+    }), `cog-1: ${workflow.name} prompt section`)
+
+    if (typeof workflow.extraListeners === 'function') {
+      ctx.effect(() => workflow.extraListeners?.(ctx) ?? (() => {}), `cog-1: ${workflow.name} listeners`)
+    }
+  }
+
+  const statusOf = (agent: unknown): Record<string, unknown> => workflow === undefined
+    ? { plugin: 'cog-1', workflow: 'off', enabled: true, orchestrated: false }
+    : workflow.status(agent)
+
+  /**
+   * The last step the Client half reported through `/cog1 client …`.
+   *
+   * The Client cannot query the Host and the Host cannot see the page, so a
+   * missing composer switch used to be unobservable from either side. The
+   * Client sends its own progress through the one channel it already owns — the
+   * switch command — and this record makes that progress readable here.
+   */
+  let lastClientReport: { at: string; step: string } | null = null
+
+  /**
+   * How the switch state reached storage, for the maintenance port.
+   *
+   * `memory-only` is a real state, not an error: the plugin still works, it just
+   * cannot survive a Host restart.
+   */
+  let switchPersistence = 'pending'
+
+  // The switch is the user's decision, so it has to outlive this process. The
+  // Host is authoritative and the composer button only mirrors it; persisting
+  // here removes the failure mode where the page shows "on" while the Host has
+  // already forgotten, and the turns run un-orchestrated with no visible cause.
+  ctx.effect(() => {
+    let unit: any = null
+    let previous = snapshot()
+    let stopped = false
+
+    const openStorage = async () => {
+      try {
+        const storage = typeof (ctx as any).get === 'function'
+          ? ((ctx as any).get('storage') ?? (ctx as any).storage)
+          : (ctx as any).storage
+        if (storage === undefined || storage === null) {
+          switchPersistence = 'memory-only'
+          return
+        }
+        // The JSON backend owns the `kv` facet; the hub has no mounted data
+        // forms, so the facet comes from the backend registry, not `form()`.
+        let facet: any
+        const registry = storage.backend
+        if (registry !== undefined && typeof registry.get === 'function') {
+          for (const name of ['json', 'kv']) {
+            try {
+              const backend = registry.get(name)
+              if (backend !== undefined && backend !== null && backend.kv !== undefined) {
+                facet = backend.kv
+                break
+              }
+            } catch { facet = undefined }
+          }
+        }
+        if (facet === undefined) {
+          try {
+            const form = storage.form('kv')
+            if (form !== undefined && typeof form.open === 'function') facet = form
+          } catch { facet = undefined }
+        }
+        if (facet === undefined || typeof facet.open !== 'function') {
+          switchPersistence = 'memory-only'
+          return
+        }
+        unit = await facet.open({ name: 'cog1', version: 1, tables: ['switch'], hasGlobal: false })
+        const loaded = await unit.loadAll()
+        const table = loaded?.tables?.switch
+        if (table !== null && typeof table === 'object') hydrate(Object.keys(table))
+        previous = snapshot()
+        switchPersistence = 'storage'
+      } catch (error) {
+        switchPersistence = 'memory-only (' + String((error as Error)?.message ?? error) + ')'
+      }
+    }
+    void openStorage()
+
+    const unsubscribe = subscribe((value) => {
+      if (stopped) return
+      const next = value.on
+      const added = next.filter((id) => !previous.includes(id))
+      const removed = previous.filter((id) => !next.includes(id))
+      previous = [...next]
+      if (unit === null) return
+      void (async () => {
+        try {
+          for (const id of added) await unit.putRecord('switch', id, { on: true })
+          for (const id of removed) await unit.deleteRecord('switch', id)
+        } catch {
+          // Memory stays authoritative; the next change writes the whole state
+          // again rather than losing the user's choice.
+        }
+      })()
+    })
+
+    return () => {
+      stopped = true
+      unsubscribe()
+      if (unit !== null && typeof unit.close === 'function') {
+        try { void unit.close() } catch { /* shutting down */ }
+      }
+    }
+  }, 'cog-1: switch persistence')
+
+
+  /**
+   * Read the Host-visible half of the Client row.
+   *
+   * `client-modules` composes one boot-graph row per enabled Loader entry that
+   * declares `dsh.client` with `platform: 'web'`. A missing row is silent on the
+   * Host and a missing factory is silent in the page, so this probe states
+   * which of the two happened instead of guessing. Never throws.
+   * @returns the diagnosis, always serializable.
+   */
+  const clientOf = (): ClientDiagnosis => {
+    const report: ClientDiagnosis = {
+      packageName: CLIENT_PACKAGE,
+      service: false,
+      loaderEntries: [],
+      graphRows: 0,
+      graphRow: null,
+      hasConversationRow: false,
+      batches: [],
+      clientPath: null,
+      baseline: null,
+      error: null,
+    }
+    try {
+      const loader = (ctx as any).loader
+      if (loader !== undefined && typeof loader.entries === 'function') {
+        for (const entry of loader.entries()) {
+          if (String(entry?.options?.name ?? '') !== CLIENT_PACKAGE) continue
+          report.loaderEntries.push({
+            id: String(entry?.options?.id ?? ''),
+            disabled: entry?.disabled === true,
+            fiber: entry?.fiber === undefined ? null : String(entry.fiber?.state ?? 'ready'),
+          })
+        }
+      }
+      const modules = (ctx as any).get === undefined
+        ? (ctx as any).clientModules
+        : ((ctx as any).get('clientModules') ?? (ctx as any).clientModules)
+      if (modules === undefined || modules === null) return report
+      report.service = true
+      const graph = typeof modules.graph === 'function' ? modules.graph() : undefined
+      const rows: any[] = graph !== undefined && Array.isArray(graph.entries) ? graph.entries : []
+      report.graphRows = rows.length
+      const row = rows.find((candidate) => candidate?.id === CLIENT_PACKAGE) ?? null
+      report.hasConversationRow = rows.some((candidate) => candidate?.id === CONVERSATION_PACKAGE)
+      if (row !== null) {
+        report.graphRow = {
+          id: String(row.id),
+          url: String(row.url ?? ''),
+          rev: String(row.rev ?? ''),
+          inject: Array.isArray(row.inject) ? row.inject.map((item: unknown) => String(item)) : [],
+          immediately: row.immediately === true,
+        }
+      }
+      const batches: any[] = graph !== undefined && Array.isArray(graph.batches) ? graph.batches : []
+      report.batches = batches.map((batch) => {
+        const carried: unknown[] = Array.isArray(batch?.entries) ? batch.entries : []
+        return {
+          phase: String(batch?.phase ?? ''),
+          hit: row !== null && carried.some((item: unknown) => String(item) === CLIENT_PACKAGE
+            || String(item).includes(CLIENT_PACKAGE)),
+        }
+      })
+      if (typeof modules.clientPath === 'function') {
+        const path: unknown = modules.clientPath(CLIENT_PACKAGE)
+        report.clientPath = path === undefined || path === null ? null : String(path)
+      }
+      if (typeof modules.artifactBaseline === 'function') {
+        const baseline: any = modules.artifactBaseline(CLIENT_PACKAGE)
+        report.baseline = baseline === undefined || baseline === null
+          ? null
+          : { mtimeMs: Math.round(Number(baseline.mtimeMs) || 0), size: Number(baseline.size) || 0 }
+      }
+      return report
+    } catch (error) {
+      report.error = String((error as Error)?.message ?? error)
+      return report
+    }
+  }
+
+  /** The maintenance-port payload; never throws into the turn. */
+  const inspectOf = (agent: unknown): Record<string, unknown> => {
+    try {
+      const status = statusOf(agent) as Record<string, any>
+      const chapters = Array.isArray(status?.turn?.chapters) ? status.turn.chapters : []
+      return {
+        ...inspect({
+          config,
+          workflow: workflow === undefined ? 'off' : workflow.name,
+          sessionId: String((agent as { id?: string })?.id ?? ''),
+          status,
+          continuationText: textOf(internalControl(0, 1).content),
+          chapterIds: chapters.map((chapter: { id?: string }) => String(chapter?.id ?? '')),
+          client: clientOf(),
+        }) as unknown as Record<string, unknown>,
+        clientReport: lastClientReport,
+        switchPersistence,
+        build: BUILD,
+      }
+    } catch (error) {
+      return { plugin: 'cog-1', error: String((error as Error)?.message ?? error) }
+    }
+  }
+
+  try {
+    ctx.tools.register(jsonTool(
+      'cog1_status',
+      'Report this session\'s COG-1 state: the current chapter plan, planning-gate state, '
+        + 'planner decisions, and per-turn latency, token, and prompt-cache metrics. Read-only.',
+      statusOf,
+    ))
+  } catch (error) {
+    log('status tool registration skipped: %s', String((error as Error)?.message ?? error))
+  }
+
+  try {
+    ctx.tools.register(jsonTool(
+      'cog1_inspect',
+      'Maintenance port for COG-1: which workflow is mounted, the per-turn switch state, '
+        + 'invariant checks, and the file behind each replaceable seam. Read-only.',
+      inspectOf,
+    ))
+  } catch (error) {
+    log('inspect tool registration skipped: %s', String((error as Error)?.message ?? error))
+  }
+
+  const visualDrafts = new VisualDraftStore()
+  registerChartTool(ctx, undefined, visualDrafts)
+
+  try {
+    registerSvgFigureTool(ctx, visualDrafts)
+  } catch (error) {
+    log('figure tool registration skipped: %s', String((error as Error)?.message ?? error))
+  }
+
+  // The composer toggle reaches this row through a slash command, because that
+  // is the one Client-callable path to a plugin-owned operation. Registration
+  // must not be silent: an unknown command name makes every toggle click
+  // resolve to nothing, which is invisible from the UI.
+  const commands = (ctx as any).commands
+  if (commands === undefined || typeof commands.register !== 'function') {
+    log('switch command unavailable: the commands service is not injected')
+  } else {
+    ctx.effect(() => commands.register({
+      name: 'cog1',
+      description: 'Arm or disarm COG-1 for the next turn; `state` returns JSON for the composer toggle.',
+      input: { hint: 'on | off | status | state | inspect | client <step>' },
+      handler: (invocation: { agent?: { id?: string }; rawInput?: string }) => {
+        const sessionId = String(invocation.agent?.id ?? '')
+        const argument = String(invocation.rawInput ?? '').trim().toLowerCase()
+        if (argument === 'client' || argument.startsWith('client ')) {
+          // The Client half's only readable channel. Treated as a report, never
+          // as a switch change: a broken Client must not move the switch.
+          const step = String(invocation.rawInput ?? '').trim().slice('client'.length).trim() || 'loaded'
+          lastClientReport = { at: new Date().toISOString(), step }
+          return { kind: 'success', text: 'ok' }
+        }
+        if (argument === 'state') {
+          // Machine-readable face used by the toggle. Keep the shape stable.
+          const state = describe(sessionId)
+          return { kind: 'success', text: JSON.stringify({ ...state, workflow: workflow === undefined ? 'off' : workflow.name }) }
+        }
+        if (argument === 'inspect') {
+          return { kind: 'success', text: JSON.stringify(inspectOf(invocation.agent)) }
+        }
+        if (argument === '' || argument === 'status') {
+          const state = describe(sessionId)
+          return {
+            kind: 'success',
+            text: `COG-1: ${state.on ? 'on' : 'off'}`
+              + (state.armedTurn === null ? '' : `; last orchestrated turn ${state.armedTurn}`)
+              + ` (workflow=${workflow === undefined ? 'off' : workflow.name})`,
+          }
+        }
+        if (argument !== 'on' && argument !== 'off') {
+          return { kind: 'error', text: 'usage: /cog1 on | off | status | state | inspect' }
+        }
+        const on = requestFor(sessionId, argument === 'on')
+        return {
+          kind: 'success',
+          text: on
+            ? 'COG-1 on: every following turn of this session is orchestrated until you switch it off.'
+            : 'COG-1 off: this session runs the plain single model again.',
+        }
+      },
+    }), 'cog-1: per-turn switch command')
+  }
+
+  log('active (%s; build=%s; wake=%d tokens, gate=%dms fast=%dms, planner=%s/%s)',
+    workflow === undefined ? 'off' : workflow.name,
+    BUILD,
+    config.wakeThresholdTokens,
+    config.gateTimeoutMs,
+    config.gateFastPathMs,
+    config.m2Provider || 'session provider',
+    config.m2Model || 'session model')
+}

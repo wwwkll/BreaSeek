@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "BreaSeek cognitive orchestration",
+    "description": "Runs a second, independent planner model that watches the writer's live output and advances one answer chapter by chapter through a planning gate."
+  }
+}

@@ -1,0 +1,38 @@
+# Development-only material: not part of the published plugin
+docs/
+test/
+skills/
+验收标准/
+tools/redundancy/
+tools/*.mjs
+tools/chart-evidence.py
+tools/replay-cognitive-pressure.mjs
+tools/setup-charts.ps1
+scripts/analyze-trace.mjs
+scripts/patch-orchestrator.mjs
+scripts/print-trace.mjs
+AGENTS.md
+
+# Runtime evidence: per-session JSONL traces contain real conversation
+# excerpts, so they stay local.
+traces/
+exports/
+relative/
+
+# Local chart environments and generated images
+.breaseek/
+_logs/
+
+# Node
+node_modules/
+__pycache__/
+*.pyc
+npm-debug.log*
+pnpm-debug.log*
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
