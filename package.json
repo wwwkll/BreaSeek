@@ -27,7 +27,7 @@
     "tools/render_server.py",
     "tools/chart_style.py",
     "tools/sequence.py",
-    "tools/requirements-charts.txt",
+    "requirements.txt",
     "vendor",
     "cordis.patch.yml",
     "locale/*.json",

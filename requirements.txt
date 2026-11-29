@@ -1,0 +1,10 @@
+# Python runtime dependencies for BreaSeek's chart renderer.
+# The plugin can install these automatically; manual install:
+#   pip install -r requirements.txt
+numpy>=2.0,<3
+matplotlib>=3.9,<4
+scipy>=1.13,<2
+scikit-learn>=1.5,<2
+cartopy>=0.24,<0.27
+geopandas>=1.0,<2
+Pillow>=10

@@ -1,9 +1,0 @@
-# Runtime imports only. Install in a dedicated environment if dependencies are absent.
-numpy>=2.0,<3
-matplotlib>=3.9,<4
-scipy>=1.13,<2
-scikit-learn>=1.5,<2
-cartopy>=0.24,<0.27
-geopandas>=1.0,<2
-# Pillow is used by the optional chart-evidence.py contact-sheet helper.
-Pillow>=10

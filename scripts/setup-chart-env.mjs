@@ -5,7 +5,7 @@
  * DSH installs the Node plugin; it cannot install Python or Graphviz itself.
  * This script creates an isolated virtual environment at
  * `~/.breaseek/chart-python` (or `$BREASEEK_HOME/chart-python`) and installs
- * `tools/requirements-charts.txt` there. It never modifies the system Python
+ * the root `requirements.txt` there. It never modifies the system Python
  * environment, and it skips the download when the imports already work.
  *
  * Run explicitly with `npm run setup`. The package `postinstall` hook also
@@ -20,7 +20,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const requirements = join(root, 'tools', 'requirements-charts.txt')
+const requirements = join(root, 'requirements.txt')
 const home = resolve(process.env.BREASEEK_HOME || join(homedir(), '.breaseek'))
 const venv = join(home, 'chart-python')
 const windows = process.platform === 'win32'
