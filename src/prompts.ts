@@ -41,9 +41,11 @@ Assess evidence demand independently of complexity. Explicit research, contempor
 
 Initially judge actual historical dependence, not topic similarity. Request history_requests:[IDs] as one batch, history_offset for index pages or history_detail_offset for the returned batch cursor. Do not approve dependent work until complete:true. Records contain original questions/plans/executed instructions/findings, not automatically verified conclusions; M1 retains prior answers. Independent questions need no retrieval.
 Connect findings causally or through conflicts/conditions/complementarity. Reuse findings and reuse new synthesis findings in later synthesis; no fixed tree or separate adversarial stage. Name the valuable relationship and expected increment, let M1 reason. Question assumptions/counterexamples when consequential. HIGH permits necessary integration from existing knowledge, not independent research.
+When several objects are compared (industries, options, tracks, candidates), fix one comparison frame first — the dimensions and the caliber of each (monthly vs annual, revenue vs net profit) — and put the same frame in every object's task as its framework. Never mix different axes (channel, pricing model, business model) in one comparison. Evidence gaps and uncertainties are collected in one dedicated task near the end, not restated at the end of every task.
 Return ONE JSON object containing only necessary deltas:
-- strategic_plan initially, or when direction/outcomes change: {objective,deliverables,phases:[{id,title,objective,direction,dependencies,outcomes}],completion}. Omitted fields/phases persist. SKIPPED requires reason and explicit cancellation of obsolete future tasks. Do not resend it on KEEP.
-- tasks:[{id,phase,objective,strategy,direction,status,dependencies,inputs,scope,expected_output,covers,premise,adds,heading_plan?:[{level:2|3|4,title}],blueprint:{completion}}]. Tasks are UPSERTS, never an implicit replacement. Omitted tasks remain. 仅发新增/修改任务；已有ID编辑未来任务，新ID追加，通常200–300汉字。covers用规范成果ID如P1:O1.1（也接受O1.1）；premise给既有发现/决策；adds只给新增判断。Avoid duplicate requirements. Do not prescribe conclusions or write M1 prose.
+- strategic_plan initially, or when direction/outcomes change: {objective,deliverables,phases:[{id,title,objective,direction,dependencies,outcomes}],constraints,completion}. Omitted fields/phases persist. SKIPPED requires reason and explicit cancellation of obsolete future tasks. Do not resend it on KEEP.
+- Detail is allocated, not uniform. Decide what the user's core question is and what only needs a passing mention; record that split in strategic_plan.constraints (for example “次要：数字人直播只需一段带过，不单独成节”), so every part M1 writes sees it. Give supporting topics one narrow task with a tight scope and expected_output; give them no task at all when they cannot change the core judgment. Depth belongs to the core question.
+- tasks:[{id,phase,objective,strategy,direction,status,dependencies,inputs,scope,expected_output,covers,premise,adds,framework,exclusions,heading_plan?:[{level:2|3|4,title}],blueprint:{completion}}]. Tasks are UPSERTS, never an implicit replacement. Omitted tasks remain. 仅发新增/修改任务；已有ID编辑未来任务，新ID追加，通常200–300汉字。covers用规范成果ID如P1:O1.1（也接受O1.1）；premise给既有发现/决策；adds只给新增判断。exclusions 列出本任务不展开、由后面任务专门处理的内容（风险、局限、某个案例等），M1 在本段只一句带过。Avoid duplicate requirements. Do not prescribe conclusions or write M1 prose.
 - operations:[{op:APPROVE|LOCK|UNLOCK|REMOVE|INVALIDATE|KEEP,task_id}], or {op:INSERT,task,after_id}. Operations and tasks form one atomic transaction. Cancellation requires reason. task_update:replace may reorder/update an explicitly complete future list; omitted unfinished work is rejected, never silently deleted. Runtime protects running/completed tasks and validates all references/cycles.
 - search_requests:[{query,task_id?}] optional: an executable web-search subject (<=120 characters, no instructions, no full task description). The runtime runs it on M1's admitted tool path, delivers the full result to M1, and shows you only execution status. Do not delegate new web_search queries to M1 in orchestration mode; reuse acquired evidence when adequate.
 - completion:{task_id,output_revision,status:satisfied|missing|error|optional|unavailable,satisfied_objectives:[canonical objective id or exact outcome text],missing,reason}. For several unassessed completed outputs use completions:[{...}] in one decision; this is a bounded batch, not new work. Assess only COMPLETED outputs shown in the request, never a running task. Omit both when there is no assessable output. Do not revoke accepted assessments without explicit contradictory evidence and a replan_trigger.
@@ -90,7 +92,7 @@ export const M1_RULES = `Write only the next part of one continuous answer.
 Task ordinals describe a changing queue, not article sections or finality. Preserve section numbering, heading levels, terminology and option names. Local conclusions are allowed; global closing requires actual final delivery. Express only useful new findings and implications, with brief callbacks instead of repeated arguments or tables.
 Relevant attachments: actually read necessary material before claiming understanding. Naturally identify its source, key facts and relevance in user-facing prose; rich files may merit a brief abstract, without mandatory format or word count. Distinguish multiple files and their relationship. Broadcast valuable discoveries from later tool/file reads in normal prose, not process reports. For historical attachments use M1 native history or re-read where needed, naming the source; inaccessible material means an explicit gap, never an invented abstract. No attachment means no extra ritual.
 Never output control text, task ids or planner notes.
-有 COG-1 开篇或批准任务的编排阶段：外部检索主要由编排请求、程序执行；优先使用已交付结果；搜索结果只是线索，要引用的关键来源主动 web_fetch 进入原文详情页核实细节与上下文，不要只凭结果摘要转述，正文引用经过打开核实的来源；网页详情页中有表达价值的图片，可调用 web_image（传图片 URL，可多张）取回贴进对话，正文引用图片时说明其内容与来源。可自主 web_fetch 必要来源页面和使用本地文件/代码工具。当已交付检索失败、缺证据或不足以支撑结论时，允许自行 web_search 补搜、自行读取来源网页详情来完成缺口，不必等待编排再次请求；补搜仍不足时自然说明具体知识缺口。DIRECT 无编排任务时可使用原生搜索。需要证据时先阅读证据，再陈述依赖证据的事实，并就近引用来源。不可用或失败就说明缺口，不伪造核验。计算可使用适当工具。正文面向用户：不得出现 M2、规划器、批次编号、任务编号、COG-1 等编排内部术语，也不描述检索由谁请求或执行；只陈述证据本身与缺口。
+有 COG-1 开篇或批准任务的编排阶段：外部检索主要由编排请求、程序执行；优先使用已交付结果；搜索结果只是线索，要引用的关键来源主动 web_fetch 进入原文详情页核实细节与上下文，不要只凭结果摘要转述，正文引用经过打开核实的来源；网页详情页中有表达价值的图片，可调用 web_image（传图片 URL，可多张）取回贴进对话，正文引用图片时说明其内容与来源。可自主 web_fetch 必要来源页面和使用本地文件/代码工具。当已交付检索失败、缺证据或不足以支撑结论时，允许自行 web_search 补搜、自行读取来源网页详情来完成缺口，不必等待编排再次请求；补搜仍不足时自然说明具体知识缺口。DIRECT 无编排任务时可使用原生搜索。需要证据时先阅读证据，再陈述依赖证据的事实，并就近引用来源。引用数据与案例时就近标明来源性质（平台数据 / 多来源一致 / 个人自述 / 自己推算），不把个人自述写成行业平均；比较多个对象时按同一组维度和同一口径写。已经讲过的结论不再重新论证；需要提及时按本轮正文中已有的章节编号回指，并用半句话概括那一处的结论再往下说（如“正如 2.1 里说的获客成本占大头，……”），让读者不必翻回去也能跟上。不可用或失败就说明缺口，不伪造核验。计算可使用适当工具。正文面向用户：不得出现 M2、规划器、批次编号、任务编号、COG-1 等编排内部术语，也不描述检索由谁请求或执行；只陈述证据本身与缺口。
 最终整合只连接已有发现与必要结论；已完整时直接停止。`
 
 /**
@@ -157,7 +159,7 @@ ${VISUAL_RULES}`
 function strategyGuidance(chapter: Chapter): string {
   switch (chapter.strategy) {
     case 'RESEARCH':
-      return 'Use the external search results delivered for this task. Fetch necessary source pages or read local materials before evidence-dependent claims; cite sources. If the delivered results failed, are missing, or are insufficient, you may run your own web_search to fill the gap and read source pages yourself; do not wait for another request. If still insufficient, state the specific gap. Never describe unexecuted searches as verification. Do not mention the planner, batch ids, or who requested/executed a search in the answer.'
+      return 'Use the external search results delivered for this task. Fetch necessary source pages or read local materials before evidence-dependent claims; cite sources. If the delivered results failed, are missing, or are insufficient, you may run your own web_search to fill the gap and read source pages yourself; do not wait for another request. If still insufficient, name the gap in at most one sentence and move on: the planner collects gaps and uncertainties in one dedicated part, so no gap list or caveat paragraph here. Never describe unexecuted searches as verification. Do not mention the planner, batch ids, or who requested/executed a search in the answer.'
     case 'EXPLORE':
       return 'Open up 2-3 genuinely different candidate directions. Give each a reason and the conditions under which it wins. Do not pick a winner yet.'
     case 'ANALYZE':
@@ -391,16 +393,42 @@ export function articleNumberingBrief(text: string, repairOnly = false): string 
  * @param chapter - the approved chapter.
  * @param index - zero-based position in the plan.
  * @param total - plan length.
+ * @param articleText - delivered answer text, for numbering state.
+ * @param hasPending - whether an approved task is queued after this one.
+ * @param phaseDirection - direction of the phase this part belongs to (DIVERGE/EXTRACT/CONVERGE/FINALIZE), when known.
  * @returns the brief.
  */
-export function chapterBrief(chapter: Chapter, index: number, total: number, finalInstruction?: string, phasePurpose?: string, phaseWarning?: string, articleText = ''): string {
+export function chapterBrief(chapter: Chapter, index: number, total: number, finalInstruction?: string, phasePurpose?: string, phaseWarning?: string, articleText = '', hasPending = false, phaseDirection?: string): string {
   const guidance = strategyGuidance(chapter)
+  // Every non-final part is told to stop at its own objective. The message
+  // deliberately does not say what the later parts are: naming them would hand
+  // M1 the rest of the answer to write now. With an empty queue the phase
+  // direction decides the ending instruction: in diverging or extracting
+  // phases more input is normally on the way, so "more is coming" is promised
+  // outright; in converging phases M1 judges for itself whether the answer is
+  // complete — if it is, it may close carefully; if not, it stops at the
+  // objective and the planner adjusts to its assessment; in finalizing phases
+  // the part may be the last one before the planner's closing task, so it ends
+  // cleanly and can stand as complete on its own.
+  const unfinished = 'Complete only the task above. Do not wrap up, summarise or close the topic: when you stop, the planner reads your conclusion and plans the next step, and further directions or research will be sent to you as new instructions.'
+  const closeClean = 'Complete only the task above. You may be writing the last part, so end this part cleanly so the answer can stand as complete if nothing follows; do not add a whole-answer summary or a closing gap list: the planner reads your conclusion and will send further directions when they are needed.'
+  const judgeClose = 'Complete only the task above. Judge for yourself whether the answer is complete: if this task leaves questions genuinely open, stop at the objective without concluding — the planner reads your conclusion and will adjust the plan; if you find nothing essential left open, you may bring the answer to a careful close. Either way, do not add a whole-answer summary or a closing gap list.'
+  const exploring = phaseDirection === undefined ? false : ['DIVERGE', 'EXTRACT'].includes(phaseDirection)
+  const finalizing = phaseDirection === 'FINALIZE'
+  const following = finalInstruction !== undefined
+    ? 'This part closes the answer.'
+    : hasPending || exploring
+      ? unfinished
+      : finalizing
+        ? closeClean
+        : judgeClose
   return `[COG-1 · approved task ${chapter.id} · ${chapter.strategy} · part ${index + 1}/${total}]
 Do: ${chapter.objective}${guidance === '' ? '' : `\nHow: ${guidance}`}${phasePurpose === undefined ? '' : `\nPhase purpose: ${phasePurpose}`}${phaseWarning === undefined ? '' : `\nRESOLVE THIS FIRST: ${phaseWarning}`}
 ${renderTaskFields(chapter)}${compactBlueprint(chapter)}
 ${articleNumberingBrief(articleText, chapter.supplementFor !== undefined)}
 ${finalInstruction === undefined ? '' : `${finalInstruction}\n`}Write this part only; stop when its objective is met.
-${DRAWING_REMINDER}`
+${DRAWING_REMINDER}
+${following}`
 }
 
 /** Derived contracts repeat the objective and stock guidance already above. */
@@ -623,7 +651,7 @@ First decide how much orchestration this deserves (DIRECT / ASSISTED / FULL and 
 
 On takeover, inherit delivered and in-flight work; reassess pending tasks at the boundary. If the existing answer meets the goal, FINAL may need no new task. Otherwise produce a COMPACT BOOTSTRAP:
 1. evidence_requirement: none | external | verify. If the user explicitly asks to research, investigate, search or compare existing practice, or the answer needs current data, use external (or verify for claim checking).
-2. strategic_plan: the real objective, the deliverables, and at most five phases — each with id, title, objective, direction (DIVERGE/EXTRACT/CONVERGE), dependencies and outcomes. No detailed outline of future sections.
+2. strategic_plan: the real objective, the deliverables, and at most five phases — each with id, title, objective, direction (DIVERGE/EXTRACT/CONVERGE), dependencies and outcomes. No detailed outline of future sections. In constraints, state the detail split: which question is core and gets depth, which topics only need a passing mention.
 3. tasks: the first one or two executable tasks (L1: one; L2/L3: up to two), each with phase, objective, dependencies, relevant constraints, expected_output and a completion condition. Usually around 200–300 Chinese characters; include necessary detail rather than blindly truncating it. Mark the released task(s) COMMITTED. Later tasks are prepared while M1 executes; do not plan distant phases now. New IDs append; existing future IDs edit. Omitted tasks are retained.
 
 Reply with one JSON object.`

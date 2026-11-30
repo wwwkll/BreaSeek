@@ -100,6 +100,11 @@ Reply with ONE JSON object only:
 {"decision":"MODIFY_PLAN","reason":"outline","planning_gate":"OPEN","chapters":[{"id":"C1","title":"part 1","objective":"do part 1","strategy":"ANALYZE","status":"COMMITTED"},{"id":"C2","title":"part 2","objective":"do part 2","strategy":"ANALYZE","status":"TENTATIVE"},{"id":"C3","title":"part 3","objective":"do part 3","strategy":"ANALYZE","status":"TENTATIVE"},{"id":"C4","title":"part 4","objective":"do part 4","strategy":"ANALYZE","status":"TENTATIVE"}],"final":false}
 On later rounds keep the same plan and answer KEEP_PLAN with no chapters.`
 
+/** Whether an approved task is still queued after the admitted one (its content is not disclosed to M1). */
+function hasPendingTask(turn: TurnState, admitted: Chapter): boolean {
+  return turn.chapters.some(chapter => chapter.id !== admitted.id && (chapter.status === 'COMMITTED' || chapter.status === 'TENTATIVE'))
+}
+
 /** Per-turn counters exposed by the status tool and used by the test report. */
 export interface TurnMetrics {
   startedAt: number
@@ -1818,7 +1823,7 @@ export class Orchestrator {
         .map(item => `Planner decision [${item.id}] (${item.status}): ${item.decision} (${item.reason})`),
     ].filter(Boolean).join('\n')
     const phaseInfo = this.phaseContext(turn, admitted)
-    const brief = [context, chapterBrief(admitted, next.index, turn.chapters.length, finalInstruction, phaseInfo.purpose, phaseInfo.warning, turn.observer.deliveredArticle)].filter(Boolean).join('\n\n')
+    const brief = [context, chapterBrief(admitted, next.index, turn.chapters.length, finalInstruction, phaseInfo.purpose, phaseInfo.warning, turn.observer.deliveredArticle, hasPendingTask(turn, admitted), phaseInfo.direction)].filter(Boolean).join('\n\n')
     turn.lastArticleNumbering = articleNumberingBrief(turn.observer.deliveredArticle, admitted.supplementFor !== undefined)
     turn.segment.instruction = brief
     const summary = continuationSummary(admitted, next.index, turn.chapters.length)
@@ -3637,10 +3642,11 @@ export class Orchestrator {
    * @param chapter - the task.
    * @returns phase purpose and an optional resolution warning.
    */
-  private phaseContext(turn: TurnState, chapter: Chapter): { purpose?: string; warning?: string } {
+  private phaseContext(turn: TurnState, chapter: Chapter): { purpose?: string; warning?: string; direction?: CognitiveDirection } {
     const phase = chapter.phase === undefined ? undefined : turn.strategicPlan?.phases.find(item => item.id === chapter.phase)
-    if (phase === undefined) return {}
-    return { purpose: phase.objective }
+    const direction = phase?.direction ?? this.phaseDirection(turn)
+    if (phase === undefined) return direction === undefined ? {} : { direction }
+    return { purpose: phase.objective, direction }
   }
 
   /**
@@ -4183,7 +4189,7 @@ export class Orchestrator {
     turn.activeIndex = next.index
     turn.metrics.steers += 1
     const phaseInfo = this.phaseContext(turn, admitted)
-    const text = chapterBrief(admitted, next.index, turn.chapters.length, undefined, phaseInfo.purpose, phaseInfo.warning, turn.observer.deliveredArticle)
+    const text = chapterBrief(admitted, next.index, turn.chapters.length, undefined, phaseInfo.purpose, phaseInfo.warning, turn.observer.deliveredArticle, hasPendingTask(turn, admitted), phaseInfo.direction)
     turn.lastArticleNumbering = articleNumberingBrief(turn.observer.deliveredArticle, admitted.supplementFor !== undefined)
     const message = internalControl(next.index, turn.chapters.length, text, continuationSummary(admitted, next.index, turn.chapters.length))
     agent.steer(message)
