@@ -27,6 +27,7 @@ import type { ClientDiagnosis } from './diagnostics.ts'
 import { internalControl, textOf } from './util.ts'
 import { registerSvgFigureTool } from './figure.ts'
 import { registerChartTool } from './chart.ts'
+import { registerWebImageTool } from './web-image.ts'
 import { VisualDraftStore } from './visual-draft.ts'
 
 export const name = 'cog-1'
@@ -125,7 +126,7 @@ export function apply(ctx: any, rawConfig: any): void {
       order: SECTION_ORDER,
       text: (context: { agent?: unknown }) => {
         if (context.agent === undefined) return ''
-        try { return workflow.sectionText(context.agent) } catch { return '' }
+        try { return workflow.sectionText(context.agent, context) } catch { return '' }
       },
     }), `cog-1: ${workflow.name} prompt section`)
 
@@ -371,6 +372,12 @@ export function apply(ctx: any, rawConfig: any): void {
     registerSvgFigureTool(ctx, visualDrafts)
   } catch (error) {
     log('figure tool registration skipped: %s', String((error as Error)?.message ?? error))
+  }
+
+  try {
+    registerWebImageTool(ctx)
+  } catch (error) {
+    log('web image tool registration skipped: %s', String((error as Error)?.message ?? error))
   }
 
   // The composer toggle reaches this row through a slash command, because that

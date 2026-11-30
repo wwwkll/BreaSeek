@@ -20,6 +20,26 @@ export function visualAgentKey(exec: any): string {
   return String(exec?.agent?.id ?? exec?.agent?.session?.id ?? exec?.sessionId ?? exec?.agent?.sessionId ?? 'default')
 }
 
+/**
+ * Per-agent record of which guide replies were already delivered in this
+ * session. The draw tools gate on it: a type whose guide was never fetched is
+ * rejected with a self-explaining error instead of being rendered blind.
+ */
+const guideDelivered = new WeakMap<object, Set<string>>()
+
+/** The session's delivered-guide set, or a throwaway set when agent is not an object. */
+export function guideSeen(agent: unknown): Set<string> {
+  if (agent === null || typeof agent !== 'object') return new Set<string>()
+  let seen = guideDelivered.get(agent)
+  if (seen === undefined) { seen = new Set<string>(); guideDelivered.set(agent, seen) }
+  return seen
+}
+
+/** True when the agent is a real object, so gating on `guideSeen` can stick. */
+export function gateable(agent: unknown): boolean {
+  return agent !== null && typeof agent === 'object'
+}
+
 /** Bounded per-agent draft store; a later draw replaces the previous draft. */
 export class VisualDraftStore {
   private readonly drafts = new Map<string, VisualDraft>()

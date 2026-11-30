@@ -8,10 +8,10 @@
  * later publishes the last reviewed figure from the shared draft store.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { VisualDraftStore } from './visual-draft.ts'
+import { VisualDraftStore, guideSeen, gateable } from './visual-draft.ts'
 
 /** Result of one figure save. */
 export interface FigureSave {
@@ -106,6 +106,7 @@ export function saveFigure(
   const source = `${stem}.svg`
   const path = `${stem}.png`
   writeFileSync(source, svg, 'utf8')
+  measureTextOverlaps(source, width, height)
   rasterize(source, path, width, height)
   const bytes = statSync(path).size
   return { id: basename(path, '.png'), path: path.replace(/\\/gu, '/'), bytes, markdown: figureMarkdown(title, path) }
@@ -142,16 +143,76 @@ export function rasterize(source: string, target: string, width: number, height:
   }
 }
 
-/** The Chromium build used for rasterizing, or `null` when this machine has none. */
-export function browserPath(): string | null {
+/**
+ * Measurement pass over the rendered DOM: pairwise intersections of visible
+ * SVG <text> boxes. The model never gets exact extents right, so a figure with
+ * overlapping text is rejected with coordinates instead of being delivered.
+ * Text-vs-text only — text over graphics is normal labeling.
+ */
+export function measureTextOverlaps(source: string, width: number, height: number, timeoutMs = 60_000): void {
+  const browser = browserPath()
+  if (browser === null) return
+  const htmlPath = `${source}.measure.html`
+  const url = pathToFileURL(htmlPath).href
+  const payload = String.raw`<pre id="figure-overlap-result"></pre><script>
+document.fonts.ready.then(() => {
+  const texts = [...document.querySelectorAll('svg text')].filter(t => {
+    const s = getComputedStyle(t);
+    return t.textContent.trim() && s.visibility !== 'hidden' && s.display !== 'none';
+  });
+  const boxes = texts.map(t => ({ text: t.textContent.trim(), r: t.getBoundingClientRect() }));
+  const overlaps = [];
+  for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+    const a = boxes[i].r, b = boxes[j].r;
+    const dx = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const dy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    if (dx > 2 && dy > 2) overlaps.push({
+      a: boxes[i].text, b: boxes[j].text,
+      aBox: [a.left, a.top, a.width, a.height].map(v => Math.round(v)),
+      bBox: [b.left, b.top, b.width, b.height].map(v => Math.round(v)),
+      dx: Math.round(dx), dy: Math.round(dy)
+    });
+  }
+  document.getElementById('figure-overlap-result').textContent =
+    btoa(unescape(encodeURIComponent(JSON.stringify({ overlaps }))));
+});
+</script>`
+  try {
+    writeFileSync(htmlPath, `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0}</style></head><body>${readFileSync(source, 'utf8')}${payload}</body></html>`, 'utf8')
+    const result = spawnSync(browser, [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--virtual-time-budget=4000',
+      `--window-size=${Math.ceil(width)},${Math.ceil(height)}`,
+      '--dump-dom',
+      url,
+    ], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true })
+    if (result.error !== undefined) throw new FigureError(`measurement pass failed: ${result.error.message}`)
+    const match = /<pre id="figure-overlap-result">([^<]*)<\/pre>/.exec(String(result.stdout ?? ''))
+    if (match === null || match[1] === '') throw new FigureError('measurement pass returned no result')
+    const { overlaps } = JSON.parse(Buffer.from(match[1], 'base64').toString('utf8')) as {
+      overlaps: Array<{ a: string; b: string; aBox: number[]; bBox: number[]; dx: number; dy: number }>
+    }
+    if (overlaps.length > 0) {
+      throw new FigureError(`检测到 ${overlaps.length} 处文字重叠，拒绝这张图：` + overlaps.map(o =>
+        `「${o.a.slice(0, 18)}」(x=${o.aBox[0]},y=${o.aBox[1]}) 与 「${o.b.slice(0, 18)}」(x=${o.bBox[0]},y=${o.bBox[1]}) 重叠 ${o.dx}×${o.dy}px`).join('；'))
+    }
+  } finally {
+    try { unlinkSync(htmlPath) } catch { /* best effort cleanup */ }
+  }
+}
+
+/** The Chromium build used for rasterizing, or `null` when this machine has none. */export function browserPath(): string | null {
   const candidates = [
     process.env.DSH_RASTERIZER,
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-    '/usr/bin/microsoft-edge',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
     '/usr/bin/google-chrome',
+    '/usr/bin/microsoft-edge',
   ]
   for (const candidate of candidates) {
     if (typeof candidate === 'string' && candidate !== '' && existsSync(candidate)) return candidate
@@ -231,7 +292,10 @@ export function registerSvgFigureTool(ctx: any, drafts: VisualDraftStore, direct
     description: '获取自由示意图（svg_figure）的 SVG 契约、适用场景和审查/发布规则。首次使用 svg_figure 前调用。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: { type: 'string' }, render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value) }] },
-    execute: async () => SVG_FIGURE_GUIDE,
+    execute: async (_args: unknown, exec: any) => {
+      guideSeen(exec?.agent).add('svg:guide')
+      return SVG_FIGURE_GUIDE
+    },
   })
   ctx.tools.register({
     name: 'svg_figure',
@@ -257,6 +321,9 @@ export function registerSvgFigureTool(ctx: any, drafts: VisualDraftStore, direct
       ],
     },
     execute: async (args: { svg?: unknown; name?: unknown; title?: unknown }, exec: any) => {
+      if (gateable(exec?.agent) && !guideSeen(exec.agent).has('svg:guide')) {
+        throw new Error('尚未取得自由示意图指南，本次调用被拒绝。先调用 svg_figure_guide 获取 SVG 契约、适用场景与审查/发布规则，再调用 svg_figure。')
+      }
       drafts.delete(exec)
       try {
         const saved = saveFigure(directory, args?.name, args?.svg, args?.title)

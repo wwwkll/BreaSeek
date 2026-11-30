@@ -44,6 +44,8 @@ export interface SharedCognitiveState {
   uncertainties: string[]
   /** Monotonic revision, so a plan can say which state it was built on. */
   revision: number
+  /** Monotonic decision numbering, independent of how many decisions are kept. */
+  decisionSeq: number
 }
 
 /** A fresh state. */
@@ -57,6 +59,7 @@ export function emptySharedState(): SharedCognitiveState {
     unresolved: [],
     uncertainties: [],
     revision: 0,
+    decisionSeq: 0,
   }
 }
 
@@ -141,7 +144,10 @@ export function mergeSharedState(state: SharedCognitiveState, raw: unknown): str
       const item = entry as Record<string, unknown>
       const decision = text(item.decision ?? item.choice ?? item.text)
       if (decision === '') continue
-      const id = text(item.id) || `D${state.decisions.length + 1}`
+      const explicitId = text(item.id)
+      const numbered = /^D(\d+)$/.exec(explicitId)
+      if (numbered !== null) state.decisionSeq = Math.max(state.decisionSeq, Number(numbered[1]))
+      const id = explicitId || `D${++state.decisionSeq}`
       const statusRaw = text(item.status).toLowerCase()
       const status: DecisionRecord['status'] = statusRaw === 'provisional' || statusRaw === 'revised' || statusRaw === 'rejected' || statusRaw === 'accepted'
         ? statusRaw
@@ -158,7 +164,10 @@ export function mergeSharedState(state: SharedCognitiveState, raw: unknown): str
       }
       const existing = state.decisions.findIndex(candidate => candidate.id === id)
       if (existing >= 0) state.decisions[existing] = next
-      else state.decisions = cap([...state.decisions, next], 16)
+      // No size cap: the convergence pressure valve bounds turn length, and
+      // rendering already budgets characters per section. Evicting accepted
+      // decisions here is what let later phases contradict earlier ones.
+      else state.decisions = [...state.decisions, next]
       changed.push('decisions')
     }
   }
@@ -209,7 +218,7 @@ export function renderSharedState(state: SharedCognitiveState, max = 2400): stri
  */
 export function reviseDecision(state: SharedCognitiveState, decision: string, reason: string, affects: string[]): DecisionRecord {
   const record: DecisionRecord = {
-    id: `D${state.decisions.length + 1}`,
+    id: `D${++state.decisionSeq}`,
     decision,
     status: 'revised',
     reason,
@@ -218,7 +227,7 @@ export function reviseDecision(state: SharedCognitiveState, decision: string, re
     affects,
     conditions: '',
   }
-  state.decisions = cap([...state.decisions, record], 16)
+  state.decisions = [...state.decisions, record]
   state.revision += 1
   return record
 }

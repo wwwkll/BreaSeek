@@ -24,7 +24,7 @@
         # opening-part behaviour is being diagnosed: without it "the plugin never
         # injected the section" and "it injected and M1 ignored it" look the same
         # from the transcript. Revert to false before delivery.
-        trace: false
+        trace: true
         # Local traces are useful evidence, but they must not accumulate forever.
         # 0 keeps them; 7 days is the delivery default.
         traceRetentionDays: 7

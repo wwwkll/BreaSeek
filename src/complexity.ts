@@ -89,7 +89,7 @@ const DECISION_SIGNALS = [
 ]
 /** Signals that later work depends on earlier results. */
 const DEPENDENCY_SIGNALS = [
-  '阶段', '步骤', '流程', '先', '再', '基于', '依赖', '路线', '实施', '落地', '里程碑', '前置',
+  '阶段', '步骤', '流程', '基于', '依赖', '路线', '实施', '落地', '里程碑', '前置',
   'phase', 'stage', 'roadmap', 'depends', 'dependency', 'implementation', 'milestone',
 ]
 /** Signals that the deliverable is substantial. */
@@ -103,15 +103,51 @@ const MULTI_SOURCE_SIGNALS = [
   'multiple', 'several sources', 'cross-check', 'triangulat', 'verify',
 ]
 
+/** Editing/execution verbs: the task is to change an artefact, not to find out. */
+const EXECUTION_VERBS = [
+  '修改', '编辑', '重构', '修复', '修补', '改正', '改写', '重写', '更新', '替换', '删除', '移除',
+  '添加', '新增', '增加', '实现', '编写', '补全', '优化', '调整', '重命名', '迁移', '拆分', '合并', '改', '修', '写',
+  'edit', 'modify', 'refactor', 'fix', 'implement', 'update', 'rewrite', 'rename', 'delete', 'remove',
+  'add', 'change', 'patch', 'debug', 'optimize', 'migrate', 'split', 'merge', 'write',
+]
+/** The artefacts an editing task acts on: code and documents, not business plans. */
+const EXECUTION_OBJECTS = [
+  '代码', '源码', '源代码', '函数', '方法', '类', '模块', '组件', '接口', '文件', '文档', '注释', '脚本', '配置',
+  '缺陷', '报错', '错误', '异常', '测试', '用例', '变量', '参数', '字段', '样式', '页面', '布局', '功能',
+  '文字', '文案', '段落', '句子',
+  'code', 'function', 'method', 'class', 'module', 'component', 'file', 'doc', 'document', 'readme',
+  'comment', 'script', 'config', 'bug', 'error', 'exception', 'test', 'variable', 'parameter', 'field',
+  'style', 'page', 'layout', 'feature', 'source',
+]
+/** Research/exploration intent that overrides the editing skip on a mixed task. */
+const EXPLORATION_SIGNALS = [
+  '研究', '探索', '调研', '探讨', '论证', '对比', '比较', '选型', '权衡', '评估', '评价', '利弊', '优劣',
+  '怎么看', '如何看待', '如何评价',
+  'explore', 'investigate', 'compare', 'evaluate', 'assess', 'tradeoff', 'versus', 'research',
+]
+
+/** ASCII signals that are deliberate prefixes (analy → analysis/analyze). */
+const STEM_SIGNALS = new Set(['quantif', 'analy', 'triangulat'])
+
 /**
  * How many distinct signals from one list the text contains.
+ *
+ * ASCII signals match whole words so 'metadata' no longer counts as 'data'
+ * and 'production' no longer counts as 'product'; stems keep suffix freedom.
  * @param text - lower-cased goal.
  * @param needles - signals to look for.
  * @returns the hit count.
  */
 function hits(text: string, needles: readonly string[]): number {
   let found = 0
-  for (const needle of needles) if (text.includes(needle)) found += 1
+  for (const needle of needles) {
+    const signal = needle.trim()
+    if (/[a-z]/.test(signal)) {
+      const escaped = signal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const pattern = STEM_SIGNALS.has(signal) ? `\\b${escaped}[a-z]*` : `\\b${escaped}\\b`
+      if (new RegExp(pattern).test(text)) found += 1
+    } else if (text.includes(signal)) found += 1
+  }
   return found
 }
 
@@ -123,6 +159,42 @@ function hits(text: string, needles: readonly string[]): number {
 function scale(count: number): number {
   if (count <= 0) return 0
   return count >= 3 ? 3 : count
+}
+
+/**
+ * Whether a goal is a concrete editing/execution task that should skip
+ * orchestration: it names an editing verb acting on a code/document artefact,
+ * and carries no research/exploration intent. A mixed task ("研究怎么改这段代码")
+ * keeps orchestration because the exploration intent wins. The runtime's
+ * tool-use escalation still upgrades a skipped turn if M1 starts researching.
+ * @param goal - the user's request text.
+ * @returns true when the turn should be answered DIRECT by the native loop.
+ */
+export function executionEditTask(goal: string): boolean {
+  const text = goal.toLowerCase()
+  const editing = hits(text, EXECUTION_VERBS) >= 1 && hits(text, EXECUTION_OBJECTS) >= 1
+  if (!editing) return false
+  const exploring = researchRequested(goal) || hits(text, EXPLORATION_SIGNALS) >= 1
+  return !exploring
+}
+
+/** Question/opinion markers: a goal carrying these needs semantic judgement. */
+const QUESTION_OPINION = /怎么看|如何看待|如何评价|怎么评价|评价|评析|点评|看法|观点|见解|认为|为什么|为何|如何|怎样|怎么办|吗|呢|？|\?|what|why|how|which|should|opinion|think|view|evaluate|assess|consider/i
+
+/**
+ * Whether the local program is confident enough to answer DIRECT without asking
+ * M2 to classify. Deliberately narrow: a clear editing task, or a trivial
+ * greeting with no question/opinion intent. Everything else — including a
+ * zero-score opinion question the keyword model cannot judge — goes to M2's fast
+ * classification, with the local score kept only as a fallback.
+ * @param goal - the user's request text.
+ * @param score - the Stage-A score (0–21).
+ * @returns true when the turn may skip M2 classification and run DIRECT.
+ */
+export function confidentDirect(goal: string, score: number): boolean {
+  if (executionEditTask(goal)) return true
+  const chars = goal.trim().length
+  return score === 0 && chars <= 12 && !QUESTION_OPINION.test(goal)
 }
 
 /**
@@ -172,6 +244,19 @@ export function assessComplexity(goal: string, config: CogConfig): ComplexityAss
   }
   const text = goal.toLowerCase()
   const chars = goal.trim().length
+  // Task nature before complexity: a concrete code/document edit is execution,
+  // not research. The native agent loop already handles it well, so orchestrating
+  // only adds latency and M1/M2 conflict. Skip unless research intent is present.
+  if (executionEditTask(goal)) {
+    return {
+      mode: 'DIRECT',
+      level: 'L0',
+      score: 0,
+      dimensions: [],
+      reasons: ['execution/editing task: an editing verb acts on a code/document artefact, with no research/exploration intent'],
+      reason: 'execution/editing task → L0 DIRECT (orchestration skipped; the native loop handles the edit, and tool-use escalation still applies if research begins)',
+    }
+  }
   const multi = hits(text, MULTI_SIGNALS)
   const research = hits(text, RESEARCH_SIGNALS)
   const timeSensitive = hits(text, TIME_SENSITIVE_SIGNALS)
@@ -390,6 +475,38 @@ export function asComplexityOverride(raw: unknown): { mode?: TaskMode; level?: T
   const reason = text(record.reason ?? record.why)
   if (mode === undefined && level === undefined && score === undefined) return undefined
   return { ...coherentOverride(mode, level, score), ...score === undefined ? {} : { score }, reason }
+}
+
+/**
+ * Parse a fast-classification reply into a coherent mode/level. Tolerates a
+ * fenced or prose-wrapped JSON object. Returns undefined when no valid mode is
+ * present, so the caller falls back to the local program score.
+ * @param raw - the classifier's reply text.
+ * @returns the classification, or undefined.
+ */
+export function parseClassification(raw: string): { mode: TaskMode; level: TaskLevel; reason: string } | undefined {
+  let obj: any
+  try {
+    obj = JSON.parse(raw.trim())
+  } catch {
+    const match = /\{[\s\S]*\}/.exec(raw)
+    if (match === null) return undefined
+    try { obj = JSON.parse(match[0]) } catch { return undefined }
+  }
+  if (obj === null || typeof obj !== 'object') return undefined
+  const modeRaw = String(obj.mode ?? '').toUpperCase()
+  const mode: TaskMode | undefined = modeRaw === 'DIRECT' || modeRaw === 'ASSISTED' || modeRaw === 'FULL'
+    ? modeRaw as TaskMode : undefined
+  if (mode === undefined) return undefined
+  const levelRaw = String(obj.level ?? '').toUpperCase()
+  const level: TaskLevel | undefined = levelRaw === 'L0' || levelRaw === 'L1' || levelRaw === 'L2' || levelRaw === 'L3'
+    ? levelRaw as TaskLevel : undefined
+  const coherent = coherentOverride(mode, level)
+  return {
+    mode: coherent.mode ?? mode,
+    level: coherent.level ?? (mode === 'DIRECT' ? 'L0' : mode === 'ASSISTED' ? 'L1' : 'L2'),
+    reason: String(obj.reason ?? '').trim(),
+  }
 }
 
 /**

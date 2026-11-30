@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { figureMarkdown } from './figure.ts'
 import { DRAWING_GUIDE } from './visual.ts'
-import { VisualDraftStore } from './visual-draft.ts'
+import { VisualDraftStore, guideSeen, gateable } from './visual-draft.ts'
+import { CHART_USAGE, CATALOG_RULES, GRAPH_COMMON, MAP_COMMON, XY_TABLE, GRAPH_TABLE, familyOf, familyTable } from './chart-usage.ts'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 export const CHART_TYPES = [
@@ -211,33 +212,24 @@ export function normalizeChart(input: any): any {
 
 /** Layer-2 selection description: what the tool is for, not how to build data. */
 export const CHART_TOOL_DESCRIPTION = '用于生成可直接展示给用户的图表及结构化视觉内容。'
-  + '当需要直观表达数据比较、变化趋势、系统结构、因果关系、流程路径、决策过程或综合认知成果时，主动考虑使用本工具。'
-  + '图形能够降低复杂信息的理解成本，并揭示文字不易呈现的关系。'
+  + '当需要直观表达数据比较、变化趋势、分布、系统结构、因果关系、流程路径或决策过程时，主动考虑使用本工具。'
   + `支持的类型：${CHART_TYPES.join('、')}。`
-  + '首次使用某个图型，或还没有取得该图型的说明/schema 时，先调用 draw_chart_guide（传 type）；已经取得过说明则可以直接调用本工具，不要凭记忆猜字段。'
+  + '硬性流程：先调用 draw_chart_guide 并传 type，取得该图型的画面说明、适用场景与字段契约，再调用本工具；未取得说明的调用会被直接拒绝，不会渲染。不确定选哪种图型时，先调用 draw_chart_guide（不传 type）取得选择表与图型清单。'
   + '根据 type 构造 data。调用成功后工具直接把图返回给你，不会自动贴进回答。'
   + '标准图表无法表达的定性机制、空间形态、自由关系或综合示意，改用 svg_figure；首次使用 svg_figure 前先调用 svg_figure_guide。'
   + '如果已经决定使用图形表达，应实际调用工具，禁止用 Mermaid 画图：不要输出以 mermaid 标记的代码块，也不要输出 SVG、DOT、PlantUML 源码。'
   + '在本会话中，这些源码不会被渲染成图，用户只会看到源码；如果你正准备写 mermaid 代码块，请改调工具。这条禁令只针对用代码块画图，真正的代码照常写代码块。'
   + '看到图后只能二选一：满意就调用 publish_chart（不传任何参数）由插件发布；不满意就重新调用 draw_chart 或 svg_figure 重画。不要调用 read_image 再看一遍，不要写路径或 Markdown 图片行，也不要只写文字把图丢掉。如果判断图错了、不适合当前段落，必须立即重画；只有重画后仍无法表达时才改用文字，不能直接放弃。'
 
-export const CHART_GUIDE_TOOL_DESCRIPTION = '获取 draw_chart 的详细绘图指南和 data 参数说明。'
-  + '首次使用某个图型，或不确定图形类型、data 字段、视觉规范或调用示例时先调用本工具；同一会话同一图型已经获得过说明则可直接调用 draw_chart。'
-  + '不传 type 返回完整绘图指南和各图型必需字段；传 type 额外返回该图型的完整 JSON Schema。'
+export const CHART_GUIDE_TOOL_DESCRIPTION = '获取 draw_chart 的绘图指南：传 type 一次返回该图型的画面说明、何时使用、真实示例、所在家族的选型对照与字段契约（JSON Schema）；不传 type 返回图型选择表、全部图型清单与通用规则。'
+  + 'draw_chart 前必须先用本工具取得所选 type 的说明，否则 draw_chart 会拒绝执行；同一会话同一图型取得过一次即可。'
   + '返回内容只用于构造 draw_chart 参数，不要直接展示给用户。'
 
 /**
- * Guide replies are cached per agent so repeated calls in one context reuse what
- * the model already received instead of re-injecting the whole document.
+ * Guide replies are cached per agent via guideSeen (visual-draft.ts); the same
+ * record gates draw_chart, so a type is only drawable after its description
+ * was delivered in this session.
  */
-const guideDelivered = new WeakMap<object, Set<string>>()
-
-function guideSeen(agent: unknown): Set<string> {
-  if (agent === null || typeof agent !== 'object') return new Set<string>()
-  let seen = guideDelivered.get(agent)
-  if (seen === undefined) { seen = new Set<string>(); guideDelivered.set(agent, seen) }
-  return seen
-}
 
 /** A short fallback when the full guide was already delivered in this context. */
 const GUIDE_CORE = `## 绘图核心规则速查
@@ -249,14 +241,17 @@ const GUIDE_CORE = `## 绘图核心规则速查
 - 调用成功后工具直接返图；看过之后只能二选一：publish_chart（无参数）发布，或重新 draw_chart 重画。不要写路径或 Markdown 图片行，也不要只写文字把图丢掉；失败时按错误修正参数或退化为文字/表格，不无限重试。`
 
 function chartCatalog(): string {
-  return ['## 支持的图型与必需字段', ...CHART_TYPES.map((type) => {
+  const lines = CHART_TYPES.map((type) => {
+    const entry = CHART_USAGE[type]
     const required = (CHART_DATA_SCHEMAS[type].required ?? []) as string[]
-    return `- ${type}: ${required.join(', ')}`
-  }),
-  '调用 draw_chart_guide 并传 type，可取得该图型的完整 JSON Schema。',
-  '示例只说明字段形状，不要复制其中的标签或数值：',
-  '{"type":"bar","data":{"labels":["A","B"],"values":[10,20]},"lang":"zh","title":"对比"}',
-  '{"type":"flow","data":{"nodes":[{"id":"a","label":"输入"},{"id":"b","label":"输出"}],"edges":[{"from":"a","to":"b"}]},"lang":"zh"}',
+    return `- ${type}（${entry.name}）：${entry.brief} · 必需字段: ${required.join(', ')}`
+  })
+  return ['## 支持的图型清单', ...lines,
+    '## 通用规则', CATALOG_RULES, XY_TABLE, GRAPH_TABLE,
+    '确定类型后，调用 draw_chart_guide 并传 type，一次取得该图型的画面说明、适用场景、示例与完整 JSON Schema。',
+    '示例只说明字段形状，不要复制其中的标签或数值：',
+    '{"type":"bar","data":{"labels":["A","B"],"values":[10,20]},"lang":"zh","title":"对比"}',
+    '{"type":"flow","data":{"nodes":[{"id":"a","label":"输入"},{"id":"b","label":"输出"}],"edges":[{"from":"a","to":"b"}]},"lang":"zh"}',
   ].join('\n')
 }
 
@@ -271,15 +266,17 @@ export function chartGuideText(type: string | undefined, agent?: unknown): strin
     if (!firstGuide) parts.push('完整指南已在本会话早先提供；若上文仍可见就直接复用，否则以上述要点为准。')
     return parts.join('\n\n')
   }
+  const entry = CHART_USAGE[type]
+  if (entry === undefined) return `不支持的图型：${type}。支持：${CHART_TYPES.join('、')}。`
+  seen.add(`type:${type}`)
+  const table = familyTable(type)
+  if (table !== undefined) parts.push(table)
+  if (familyOf(type) === 'graph') parts.push(GRAPH_COMMON)
+  if (familyOf(type) === 'map') parts.push(MAP_COMMON)
+  parts.push(entry.block)
   const schema = CHART_DATA_SCHEMAS[type]
-  if (schema === undefined) return `不支持的图型：${type}。支持：${CHART_TYPES.join('、')}。`
-  if (seen.has(`type:${type}`)) {
-    parts.push(`## ${type} 的 data 契约（本轮已提供过，再次给出以便直接构造）\n${JSON.stringify(schema)}`)
-  } else {
-    seen.add(`type:${type}`)
-    parts.push(`## ${type} 的 data 契约\n${JSON.stringify(schema)}`)
-  }
-  parts.push(`调用形状：{"type":"${type}","data":{…},"lang":"zh"}`)
+  parts.push(`## ${type} 的 data 契约\n${JSON.stringify(schema)}`)
+  parts.push(`调用形状：{"type":"${type}","data":{…},"lang":"zh"}。取得说明后即可调用 draw_chart。`)
   return parts.join('\n\n')
 }
 
@@ -469,6 +466,14 @@ export function registerChartTool(ctx: any, worker = new ChartWorker(), drafts =
       ],
     },
     execute: async (args: any, exec: any) => {
+      // Prerequisite gate: a type whose guide was never delivered is rejected
+      // with the exact recovery call instead of being rendered blind. Type is
+      // read from the normalized spec so an inferred type gates correctly too.
+      let spec: any
+      try { spec = normalizeChart(args) } catch (e) { throw new Error(`draw_chart 拒绝这张图：${(e as Error).message}`) }
+      if (gateable(exec?.agent) && !guideSeen(exec.agent).has(`type:${spec.type}`)) {
+        throw new Error(`尚未取得 ${spec.type} 的图型说明，本次调用被拒绝、没有渲染。先调用 draw_chart_guide 并传 type="${spec.type}"，取得画面说明、适用场景与字段契约后，再调用 draw_chart。`)
+      }
       drafts.delete(exec)
       try {
         const r = await worker.draw(args)

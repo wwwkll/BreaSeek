@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 os.environ.setdefault('MPLCONFIGDIR', str(ROOT.parent / '_logs' / 'mplcache'))
 Path(os.environ['MPLCONFIGDIR']).mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(ROOT / 'vendor' / 'nature-figure-craft'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
@@ -31,6 +32,8 @@ import sklearn.mixture
 import geopandas
 from sequence import sequence
 from chart_style import typography, wrap_label
+from layout_guard import enforce
+import graph_guard
 
 if os.environ.get('CARTOPY_DATA_DIR'):
     cartopy.config['data_dir'] = Path(os.environ['CARTOPY_DATA_DIR'])
@@ -79,36 +82,6 @@ def categories(d, key='values'):
 
 def graph_png(kind, data, lang):
     fonts = typography(lang)
-    nodes = data['nodes']
-    ids = [n['id'] for n in nodes]
-    if len(set(ids)) != len(ids):
-        raise ValueError('node ids must be unique')
-    # No caller-authored DOT or attributes: strings are quoted, ids generated.
-    quote = lambda s: json.dumps(str(s), ensure_ascii=False)
-    lookup = {n: f'n{i}' for i, n in enumerate(ids)}
-    font = fonts.font + ' Bold'
-    direction = data.get('direction', 'TB' if kind in ('architecture', 'tree') else 'LR')
-    lines = ['digraph G {', f'graph [rankdir={direction},bgcolor="white",dpi=160,nodesep=.3,ranksep=.3];',
-             f'node [shape=box,style="rounded,filled",fontname={quote(font)},fontsize={fonts.body},'
-             f'fillcolor={quote(S.GREY["fill"])},color={quote(S.ACADEMIC[3])},fontcolor={quote(S.GREY["text"])},penwidth=.8,margin=".16,.09"];',
-             f'edge [fontname={quote(font)},fontsize={fonts.tick},color={quote(S.GREY["line"])},fontcolor={quote(S.GREY["text"])},penwidth=.8,arrowsize=.7];']
-    groups = {}
-    for n in nodes:
-        shape = {'decision': 'diamond', 'start': 'ellipse', 'end': 'doublecircle' if kind == 'state_machine' else 'box'}.get(n.get('kind'), 'box')
-        if kind == 'state_machine' and n.get('kind') not in ('start', 'end'):
-            shape = 'ellipse'
-        declaration = f'{lookup[n["id"]]} [label={quote(wrap_label(n["label"], fonts.columns))},shape={shape}];'
-        if n.get('group'):
-            groups.setdefault(n['group'], []).append(declaration)
-        else:
-            lines.append(declaration)
-    for i, (group, declarations) in enumerate(groups.items()):
-        lines.append(f'subgraph cluster_{i} {{ label={quote(wrap_label(group, fonts.columns))}; fontname={quote(font)}; fontsize={fonts.body}; color={quote(S.GREY["line"])}; ' + ' '.join(declarations) + '}')
-    for e in data['edges']:
-        if e['from'] not in lookup or e['to'] not in lookup:
-            raise ValueError('edge endpoints must name existing nodes')
-        lines.append(f'{lookup[e["from"]]} -> {lookup[e["to"]]} [label={quote(wrap_label(e.get("label", ""), fonts.columns - 4))},style={"dashed" if e.get("dashed") else "solid"}];')
-    lines.append('}')
     candidates = [os.environ.get('BREASEEK_DOT'),
                   str(Path(os.environ.get('LOCALAPPDATA', '')) / 'BreaSeek/graphviz/bin/dot.exe'),
                   str(ROOT.parent / '_logs/gv/graphviz/bin/dot.exe')]
@@ -117,12 +90,19 @@ def graph_png(kind, data, lang):
         dot = shutil.which('dot')
     if not dot:
         raise ValueError('Graphviz missing; set BREASEEK_DOT to an absolute dot executable path')
-    result = subprocess.run([dot, '-Tpng'], input='\n'.join(lines).encode('utf-8'),
-                            capture_output=True, timeout=15,
-                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-    if result.returncode or not result.stdout.startswith(b'\x89PNG\r\n\x1a\n'):
-        raise ValueError('Graphviz: ' + result.stderr.decode('utf-8', 'replace')[:500])
-    return plt.imread(io.BytesIO(result.stdout), format='png')
+
+    def runner(src, fmt):
+        result = subprocess.run([dot, '-T' + fmt], input=src.encode('utf-8'),
+                                capture_output=True, timeout=15,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        if result.returncode:
+            raise ValueError('Graphviz: ' + result.stderr.decode('utf-8', 'replace')[:500])
+        return result.stdout
+
+    png, report = graph_guard.enforce_graph(kind, data, fonts, runner)
+    if not png.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise ValueError('Graphviz: renderer did not return a PNG')
+    return plt.imread(io.BytesIO(png), format='png'), report
 
 
 def render(spec, output):
@@ -131,6 +111,7 @@ def render(spec, output):
     lang = spec.get('lang', 'zh')
     fonts = typography(lang)
     texts = TEXTS[lang]
+    graph_report = None
     aspect = max(.62, min(2.5, .18 * (len(d.get('messages', [])) + 2))) if kind == 'sequence' else .62
     p = setup(lang, aspect)
     note = ''
@@ -169,7 +150,7 @@ def render(spec, output):
         else:
             fig, ax = plt.subplots(figsize=p.figsize)
             if kind in ('flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree'):
-                img = graph_png(kind, d, lang)
+                img, graph_report = graph_png(kind, d, lang)
                 # Canvas aspect follows the layout; avoid large blank bands.
                 fig.set_size_inches(max(3.5, img.shape[1] / 160 + .6), max(2.5, img.shape[0] / 160 + 1))
                 ax.imshow(img); ax.axis('off')
@@ -364,12 +345,15 @@ def render(spec, output):
             artist.set_fontsize(min((fonts.note, fonts.tick, fonts.body, fonts.title), key=lambda v: abs(size-v)))
             artist.set_fontweight('bold')
         footer_space = min(.35, (footer.count('\n') + 1) * fonts.note * 1.6 / (72 * fig.get_figheight())) if footer else 0
-        fig.tight_layout(rect=(0, footer_space, 1, 1))
+        rect = (0, footer_space, 1, 1)
+        fig.tight_layout(rect=rect)
+        layout = graph_report if graph_report is not None else enforce(fig, kind, d, fonts, rect=rect)
         fig.savefig(output, dpi=150, bbox_inches='tight', facecolor='white')
         if Path(output).read_bytes()[:8] != b'\x89PNG\r\n\x1a\n':
             raise ValueError('renderer produced invalid PNG')
         return {'path': str(Path(output).resolve()).replace('\\', '/'),
-                'elapsed_ms': round((time.perf_counter() - started) * 1000, 1), 'note': note}
+                'elapsed_ms': round((time.perf_counter() - started) * 1000, 1), 'note': note,
+                'layout': layout}
     finally:
         plt.close('all')
 

@@ -14,6 +14,8 @@ export interface PlanRequest {
   sessionId: string
   /** Planning operation, used for trace attribution and budget selection. */
   op?: string
+  /** Per-call timeout; defaults to `m2TimeoutMs`. Fast classification uses a tighter budget. */
+  timeoutMs?: number
   /** Deprecated compatibility field, ignored: global model output settings win. */
   maxTokens?: number
 }
@@ -61,17 +63,18 @@ export class Planner {
     request.signal?.addEventListener('abort', onAbort, { once: true })
     if (request.signal?.aborted) onAbort()
     let timedOut = false
+    const timeoutMs = request.timeoutMs ?? this.config.m2TimeoutMs
     const timer = setTimeout(() => {
       timedOut = true
       controller.abort(new Error('COG-1 planner timeout'))
-    }, this.config.m2TimeoutMs)
+    }, timeoutMs)
     /**
      * The provider renders every abort as the same generic "Request was
      * aborted", so the trace has to say which abort happened: a call that will
      * never answer, or a turn that ended underneath it.
      */
     const abortReason = (): string => timedOut
-      ? `timeout: no planner reply within ${this.config.m2TimeoutMs}ms`
+      ? `timeout: no planner reply within ${timeoutMs}ms`
       : `cancelled: ${String(request.signal?.reason?.message ?? 'the owning request ended before the planner replied')}`
     const options: Record<string, unknown> = {
       provider: request.provider,

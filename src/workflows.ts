@@ -26,7 +26,7 @@ export interface Workflow {
   /** Attach the runtime observations; the returned function removes them. */
   attach(): () => void
   /** Text for the dynamic `cog-1:executor` system-prompt section. */
-  sectionText(agent: any): string
+  sectionText(agent: any, context?: any): string
   /** Snapshot for the status tool. */
   status(agent: any): Record<string, unknown>
   /** Listeners the strategy needs beyond `attach()`. */
@@ -52,7 +52,7 @@ function cogFactory(OrchestratorClass: typeof Orchestrator): WorkflowFactory {
     return {
       name: 'cog',
       attach: () => orchestrator.attach(),
-      sectionText: agent => orchestrator.sectionText(agent),
+      sectionText: (agent, context) => orchestrator.sectionText(agent, context),
       status: agent => orchestrator.status(agent),
     }
   }

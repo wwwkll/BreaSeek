@@ -44,6 +44,15 @@ export interface CogConfig {
    * a generic "Request was aborted".
    */
   m2TimeoutMs: number
+  /**
+   * Fast routing classification: before planning, a tiny M2 call decides the
+   * mode/level semantically. The local keyword score is only a prior and a
+   * fallback. Confident editing/trivial goals skip it; everything else is
+   * classified. Disable to fall back to pure local scoring.
+   */
+  fastClassify: boolean
+  /** Dead-request guard for the fast classification call; tight, since it is tiny. */
+  classifyTimeoutMs: number
   /** Recent finished turns included in M2's context (default 5). */
   contextTurns: number
   /** Approximate token budget for M2's dynamic context tail. */
@@ -253,6 +262,8 @@ export function resolveConfig(raw: Partial<CogConfig> = {}): CogConfig {
     m2MaxTokens: 0,
     m2Temperature: 0.8,
     m2TimeoutMs: 180000,
+    fastClassify: true,
+    classifyTimeoutMs: 5000,
     contextTurns: 5,
     m2ContextTokenBudget: 6000,
     wakeThresholdTokens: 500,
@@ -306,6 +317,7 @@ export function resolveConfig(raw: Partial<CogConfig> = {}): CogConfig {
   }
   merged.m2MaxTokens = intInRange('m2MaxTokens', merged.m2MaxTokens, 0, 200000)
   merged.m2TimeoutMs = intInRange('m2TimeoutMs', merged.m2TimeoutMs, 1000, 1800000)
+  merged.classifyTimeoutMs = intInRange('classifyTimeoutMs', merged.classifyTimeoutMs, 500, 60000)
   merged.contextTurns = intInRange('contextTurns', merged.contextTurns, 0, 50)
   merged.m2ContextTokenBudget = intInRange('m2ContextTokenBudget', merged.m2ContextTokenBudget, 512, 200000)
   merged.wakeThresholdTokens = intInRange('wakeThresholdTokens', merged.wakeThresholdTokens, 50, 20000)
@@ -338,7 +350,7 @@ export function resolveConfig(raw: Partial<CogConfig> = {}): CogConfig {
   if (!['auto', 'direct', 'assisted', 'full'].includes(merged.activation)) {
     throw new Error(`COG-1 config: activation must be 'auto', 'direct', 'assisted' or 'full' (got ${JSON.stringify(merged.activation)})`)
   }
-  for (const flag of ['wake', 'multiStep', 'isolateContext', 'creativePlan', 'trace', 'enabled', 'alwaysOn', 'switchForcesOrchestration', 'admitWithoutPlanner', 'editorialPass', 'convergenceGate', 'diagnosticTrace', 'enforceResearch', 'lengthGuardEnabled'] as const) {
+  for (const flag of ['wake', 'multiStep', 'isolateContext', 'creativePlan', 'trace', 'enabled', 'alwaysOn', 'switchForcesOrchestration', 'admitWithoutPlanner', 'editorialPass', 'convergenceGate', 'diagnosticTrace', 'enforceResearch', 'lengthGuardEnabled', 'fastClassify'] as const) {
     if (typeof merged[flag] !== 'boolean') throw new Error(`COG-1 config: ${flag} must be a boolean`)
   }
   if (typeof merged.m2Temperature !== 'number' || merged.m2Temperature < 0 || merged.m2Temperature > 2) {
