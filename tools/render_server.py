@@ -152,7 +152,13 @@ def render(spec, output):
             if kind in ('flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree'):
                 img, graph_report = graph_png(kind, d, lang)
                 # Canvas aspect follows the layout; avoid large blank bands.
-                fig.set_size_inches(max(3.5, img.shape[1] / 160 + .6), max(2.5, img.shape[0] / 160 + 1))
+                # Cap the canvas so the published image stays below the ~4096 px
+                # preview limit of the host: a long LR decision chain laid out by
+                # graphviz at 160 dpi can otherwise exceed it and the image then
+                # shows up as "cannot preview" in the answer.
+                MAX_IN = 23.0  # 23 in x 150 dpi savefig = 3450 px
+                fig.set_size_inches(max(3.5, min(img.shape[1] / 160 + .6, MAX_IN)),
+                                    max(2.5, min(img.shape[0] / 160 + 1, MAX_IN)))
                 ax.imshow(img); ax.axis('off')
             elif kind == 'sequence':
                 sequence(ax, d, lang=lang)
