@@ -889,8 +889,13 @@ export class Orchestrator {
         // Hard opening requirement, delivered as the step's own last message.
         // A classification-pending turn opens bounded too: M2 may upgrade it, and
         // an unbounded opening would let M1 answer the whole question first.
+        // When the previous turn just delivered a substantial answer, this turn
+        // is a follow-up on it, not a fresh question: the fresh-opening bounds
+        // would force M1 into a two-sentence acknowledgment, and M2 reading that
+        // acknowledgment sees the request "addressed" and closes the turn
+        // without doing the requested work (e.g. actually redrawing a chart).
         created.boundedOpening = true
-        return openingControl()
+        return openingControl((state.lastTurn?.answerChars ?? 0) >= CONTINUATION_ANSWER_CHARS)
       }
       // DIRECT answers as a clean single model: no cog-1 context injection. A
       // knowledge-demand reminder here pushed M1 to search even for tasks that
