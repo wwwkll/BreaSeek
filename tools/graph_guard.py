@@ -21,12 +21,15 @@ def _tint(hex_color, factor=.84):
 
 
 def _mindmap_lines(data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep):
-    """XMind-style mind map: root centered, branches radiating left and right,
-    each top-level branch in its own color, curved edges without arrowheads.
+    """XMind-style mind map, each top-level branch in its own color, curved
+    arrowless edges pinned to east/west ports so they leave horizontally and
+    bend into the child like XMind's classic branch curves.
 
-    Layout trick inside plain dot: rankdir=LR; edges on the right point
-    parent->child while edges on the left are reversed (child->parent), so the
-    root ends up between the two sides at the middle rank."""
+    direction='LR' (default): XMind logic-chart layout — root at the left,
+    every branch expanding right, the map growing as long as needed.
+    direction='radial': root centered with branches split by subtree size and
+    radiating left and right; left edges are reversed (child->parent) so both
+    sides mirror around the root at the middle rank."""
     nodes = data['nodes']
     ids = [n['id'] for n in nodes]
     if len(set(ids)) != len(ids):
@@ -61,16 +64,19 @@ def _mindmap_lines(data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep)
     def subtree(nid):
         return 1 + sum(subtree(c) for c in children.get(nid, []))
 
-    # Split the root's children into two halves balanced by subtree size.
+    # Split the root's children into two halves balanced by subtree size —
+    # only in the radial layout; the right-expanding layout keeps the order.
+    radial = data.get('direction', 'LR') == 'radial'
     kids = children.get(root, [])
     if not kids:
         raise ValueError('mindmap needs at least one branch under the root')
     total, acc, split_at = sum(subtree(k) for k in kids), 0, 0
-    for i, k in enumerate(kids):
-        acc += subtree(k)
-        split_at = i + 1
-        if acc * 2 >= total:
-            break
+    if radial:
+        for i, k in enumerate(kids):
+            acc += subtree(k)
+            split_at = i + 1
+            if acc * 2 >= total:
+                break
     side, branch_color = {}, {}
 
     def assign(nid, s, color):
@@ -80,7 +86,7 @@ def _mindmap_lines(data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep)
             assign(c, s, color)
 
     for i, k in enumerate(kids):
-        assign(k, 'L' if i < split_at else 'R', S.ACADEMIC[i % len(S.ACADEMIC)])
+        assign(k, 'L' if radial and i < split_at else 'R', S.ACADEMIC[i % len(S.ACADEMIC)])
 
     font = fonts.font + ' Bold'
     lines = ['digraph G {',
@@ -91,7 +97,8 @@ def _mindmap_lines(data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep)
     for n in nodes:
         nid = n['id']
         if nid == root:
-            attrs = (f'shape=ellipse,fillcolor={quote(S.ACADEMIC[3])},fontcolor=white,'
+            # Dark rounded block with white text, like the XMind central topic.
+            attrs = (f'fillcolor={quote(S.ACADEMIC[3])},fontcolor=white,'
                      f'fontsize={fonts.body + 2},penwidth=1.2')
         else:
             color = branch_color[nid]

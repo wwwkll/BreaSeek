@@ -55,7 +55,13 @@ for (const type of CHART_TYPES) {
     props = { lon: numbers, lat: numbers, values: numbers, extent: { ...numbers, minItems: 4, maxItems: 4 } }; required = ['lon', 'lat', 'values']
   } else if (type === 'choropleth') {
     props = { features: list(object({ name: str, value: num, coordinates: list({ ...numbers, minItems: 2, maxItems: 2 }, 1000) }, ['name', 'value', 'coordinates'])), extent: { ...numbers, minItems: 4, maxItems: 4 } }; required = ['features']
-  } else if (['flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree', 'mindmap'].includes(type)) {
+  } else if (type === 'mindmap') {
+    props = {
+      nodes: list(object({ id: str, label: str, kind: str, group: str }, ['id', 'label']), 60),
+      edges: list(object({ from: str, to: str, label: str, dashed: { type: 'boolean' } }, ['from', 'to']), 120),
+      direction: { type: 'string', enum: ['LR', 'radial'] },
+    }; required = ['nodes', 'edges']
+  } else if (['flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree'].includes(type)) {
     props = {
       nodes: list(object({ id: str, label: str, kind: { type: 'string', enum: ['process', 'decision', 'start', 'end'] }, group: str }, ['id', 'label']), 60),
       edges: list(object({ from: str, to: str, label: str, dashed: { type: 'boolean' } }, ['from', 'to']), 120),

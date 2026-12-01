@@ -453,17 +453,15 @@ n×n 方格，颜色深浅和正负对应数值（发散色标），格内写数
     name: '脑图',
     brief: '总结梳理、围绕一个中心对称展开',
     block: `### mindmap（脑图）
-画面（根居中，分支向左右两侧辐射，每条主枝一个颜色，平滑枝干曲线连接、无箭头）：
-              [主题]
-     ┌───────┴───────┐
- [分支一]          [分支二]
-  /    \\            /    \\
-[要点] [要点]   [要点] [要点]
-何时用：对一段内容做总结梳理、知识框架、读书笔记、把"几个方面各自展开"画成一张对称的全景图；用户提到"画个脑图/思维导图"时优先选它。
+画面（默认根在左侧深色圆角块，分支逐层向右展开，图可以很长；每条主枝一个颜色，平滑枝干曲线、无箭头）：
+[主题]──┬─[分支一]──┬─[要点]
+        │           └─[要点]
+        └─[分支二]───[要点]
+何时用：对一段内容做总结梳理、知识框架、读书笔记、把"几个方面各自展开"画成一张全景图；用户提到"画个脑图/思维导图"时优先选它。内容多、层级深时默认样式可以一直向右拉长，不怕挤。
 不要用于：有先后过程（flow）；有判断分支（decision）；有横向依赖（dependency）；强调从上往下的层级归属时用 tree 更直观。
 结构要求：必须恰好一个根（没有任何边指入的节点）；每个节点最多一个父节点；全部节点必须连通，不能有孤立节点或回路。
-布局：引擎自动把根的子分支按子树大小均分到左右两侧，不能指定坐标或方向（direction 字段无效）；节点上的 kind 字段无效（一律圆角矩形，根为椭圆）。分支颜色由引擎按主枝分配，无需指定。
-节点建议：≤30 个；主枝 4～8 条最清晰；label 短语化，不要写整句。
+布局：direction 可选 "LR"（默认，根在左、向右展开）或 "radial"（根居中、左右辐射）；不能指定坐标。节点上的 kind 字段无效（一律圆角矩形）。分支颜色由引擎按主枝分配，无需指定。
+节点建议：≤40 个；主枝 3～8 条最清晰；label 短语化，不要写整句。
 例子：需求"把上面讲的内容总结成脑图"。data={"nodes":[{"id":"r","label":"小程序分享"},{"id":"a","label":"入口与活跃"},{"id":"b","label":"权限梳理"},{"id":"a1","label":"朋友圈预览"},{"id":"a2","label":"聊天发送"},{"id":"b1","label":"页面权限"},{"id":"b2","label":"接口权限"}],"edges":[{"from":"r","to":"a"},{"from":"r","to":"b"},{"from":"a","to":"a1"},{"from":"a","to":"a2"},{"from":"b","to":"b1"},{"from":"b","to":"b2"}]}。
 字段：nodes/edges 见下方共同字段；edges 的 label 很少用（脑图连线不带说明），dashed 可用。`,
   },
@@ -521,14 +519,14 @@ export const GRAPH_TABLE = `### 七种关系图，怎么选
 | 有判断条件、走不同分支 | decision | 菱形判断节点，边上写"是/否" |
 | 系统由哪些模块组成、怎么连接 | architecture | 用 group 圈出子系统，不分先后 |
 | 逐层展开、没有回路 | tree | 组织/分类/指标拆解 |
-| 一层一层展开、分支要围绕中心对称呈现 | mindmap | 根居中、左右辐射，每条主枝一个颜色 |
+| 一层一层展开、分支要围绕中心对称呈现 | mindmap | 默认根在左、逐层向右展开（可拉长）；direction="radial" 时根居中左右辐射 |
 | 谁依赖谁 | dependency | 允许横向连接 |
 | 一个对象在有限状态间迁移 | state_machine | 状态是椭圆，边上是触发事件 |
 | 多个角色/系统按时间先后的来回调用 | sequence | 不是 Graphviz，单独一型 |`
 
 /** Graphviz 六型的共同字段与提醒，注入在每个关系图块之前。 */
 export const GRAPH_COMMON = `### 关系图共同说明（flow / decision / architecture / tree / mindmap / dependency / state_machine）
-共同字段：nodes=[{id 唯一标识, label 显示文字, kind 可选 process/decision/start/end, group 可选分组名}] ≤60；edges=[{from, to（必须是已有 id）, label 可选, dashed 可选}] ≤120；direction LR/TB 可选（flow/decision/dependency/state_machine 默认 LR，architecture/tree 默认 TB；mindmap 忽略 direction，固定左右辐射）。
+共同字段：nodes=[{id 唯一标识, label 显示文字, kind 可选 process/decision/start/end, group 可选分组名}] ≤60；edges=[{from, to（必须是已有 id）, label 可选, dashed 可选}] ≤120；direction LR/TB 可选（flow/decision/dependency/state_machine 默认 LR，architecture/tree 默认 TB；mindmap 的 direction 是 LR=向右展开（默认）/radial=根居中辐射）。
 节点默认圆角矩形；decision 是菱形，start 椭圆，end 在状态机里是双圈；group 相同的节点被带标题的框圈起来；长标签自动换行。
 通用提醒：布局由引擎决定，不能指定坐标；节点尽量 ≤15 个，超过就拆图或改用 svg_figure；边上文字写条件/动作。`
 
