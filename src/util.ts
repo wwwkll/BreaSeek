@@ -83,38 +83,23 @@ export function internalControl(index: number, total: number, brief?: string, su
  * with it; a rule delivered as the step's own instruction does not. Without
  * this, M1 answers the whole question in the opening part and the plan that
  * arrives afterwards structures an answer that has already been written.
- * @param followUp - when true, the message follows a just-delivered long
- *   answer. The fresh-opening bounds (two sentences, no deliverables) exist to
- *   stop M1 from answering a whole new question before the plan exists; they
- *   are actively wrong for a short follow-up that asks for concrete work (for
- *   example "redraw this with the chart tool"): M1 would be forced into a
- *   two-sentence apology, and the planner reading that apology sees the
- *   question "addressed" and closes the turn without the artifact. The
- *   follow-up variant routes by what the message actually asks for and demands
- *   the artifact instead of an admission.
  * @returns a message accepted by `agent/pre-step`'s `decision.messages`.
  */
-export function openingControl(followUp = false): any {
-  const text = followUp
-    ? [
-      '【追问承接 · COG-1】这条消息紧跟上一轮已交付的长回答，按它实际要求什么来处理：',
-      '1) 要求具体交付或修正（例如用指定工具重画图表、修改或补充某处内容）：这一步直接调用所需工具完成交付，不要只承认问题、解释原因或描述“正确的做法”而不动手；',
-      '2) 要求在原回答基础上继续展开或深入：写紧接其后的下一部分，写完立即停止，后续由规划器产出；',
-      '3) 全新的独立问题：只写有限开篇——最多两句话、不超过 120 个汉字，一句话承接问题，一句话给出处理框架，写完立即停止。',
-      '不要重复上一轮已交付的内容；已流式输出的文字无法撤回。不得出现编排内部术语。',
-    ].join('\n')
-    : [
-      '【开篇硬约束 · COG-1】这是同一篇回答的有限开篇，不要提前给出整篇完整判断。',
-      '有相关附件时先实际读取必要内容，简短表达来源、关键发现及与问题的关系；重要丰富资料可简述，不适用下方两句话或 120 字的限制，但保持开篇范围，不做固定摘要仪式。未读取或失败不得编造。无相关附件时：只允许写开头，最多两句话、不超过 120 个汉字；遵守以下规则：',
-      '1) 一句话承接用户原问题，保留其探索范围，不替用户缩窄成可行性论证；',
-      '2) 一句话给出让它变得可处理的框架或关键区分。',
-      '禁止：结论、建议、数字、预测、清单、小标题，以及宣布后续计划。',
-      '写完立即停止。后面的章节由规划器产出，会接着你的最后一句继续，所以这一段看起来没写完是正确状态。',
-    ].join('\n')
+export function openingControl(): any {
   return deepFreeze({
     id: newId(),
     role: 'user',
-    content: [{ type: 'text', text }],
+    content: [{
+      type: 'text',
+      text: [
+        '【开篇硬约束 · COG-1】这是同一篇回答的有限开篇，不要提前给出整篇完整判断。',
+        '有相关附件时先实际读取必要内容，简短表达来源、关键发现及与问题的关系；重要丰富资料可简述，不适用下方两句话或 120 字的限制，但保持开篇范围，不做固定摘要仪式。未读取或失败不得编造。无相关附件时：只允许写开头，最多两句话、不超过 120 个汉字；遵守以下规则：',
+        '1) 一句话承接用户原问题，保留其探索范围，不替用户缩窄成可行性论证；',
+        '2) 一句话给出让它变得可处理的框架或关键区分。',
+        '禁止：结论、建议、数字、预测、清单、小标题，以及宣布后续计划。',
+        '写完立即停止。后面的章节由规划器产出，会接着你的最后一句继续，所以这一段看起来没写完是正确状态。',
+      ].join('\n'),
+    }],
     source: { kind: 'continuation', part: 0, total: 0 },
   })
 }
