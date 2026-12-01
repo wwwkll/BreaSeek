@@ -84,7 +84,7 @@ def _mindmap_lines(data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep)
 
     font = fonts.font + ' Bold'
     lines = ['digraph G {',
-             f'graph [rankdir=LR,splines=curved,bgcolor="white",dpi={DPI},nodesep={nodesep},ranksep={ranksep}];',
+             f'graph [rankdir=LR,splines=true,bgcolor="white",dpi={DPI},nodesep={nodesep},ranksep={ranksep}];',
              f'node [shape=box,style="rounded,filled",fontname={quote(font)},fontsize={fonts.body},'
              f'fillcolor={quote(S.GREY["fill"])},color={quote(S.GREY["line"])},fontcolor={quote(S.GREY["text"])},penwidth=.9,margin=".18,.1"];',
              f'edge [dir=none,fontname={quote(fonts.font)},fontsize={edge_fs},color={quote(S.GREY["line"])},fontcolor={quote(S.GREY["text"])},penwidth=1.3];']
@@ -103,9 +103,12 @@ def _mindmap_lines(data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep)
         edge_texts.append(text)
         label_attr = f'label=<{_html_label(text)}>, ' if text.strip() else ''
         # Left-side edges are reversed so both sides radiate from the root.
+        # Ports pin both ends to the east/west borders so the spline leaves
+        # horizontally and bends into the child like an XMind branch curve.
         src, dst = (e['to'], e['from']) if side.get(e['to']) == 'L' else (e['from'], e['to'])
         color = branch_color.get(e['to'], S.GREY['line'])
         lines.append(f'{lookup[src]} -> {lookup[dst]} [{label_attr}color={quote(color)},'
+                     f'tailport=e,headport=w,'
                      f'style={"dashed" if e.get("dashed") else "solid"}];')
     lines.append('}')
     return '\n'.join(lines), edge_texts
