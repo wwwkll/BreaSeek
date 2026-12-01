@@ -181,6 +181,10 @@ export function executionEditTask(goal: string): boolean {
 /** Question/opinion markers: a goal carrying these needs semantic judgement. */
 const QUESTION_OPINION = /怎么看|如何看待|如何评价|怎么评价|评价|评析|点评|看法|观点|见解|认为|为什么|为何|如何|怎样|怎么办|吗|呢|？|\?|what|why|how|which|should|opinion|think|view|evaluate|assess|consider/i
 
+/** At this length the previous turn's answer reads as orchestrated long-form
+ * work, so a short follow-up message is judged against that context. */
+export const CONTINUATION_ANSWER_CHARS = 2000
+
 /**
  * Whether the local program is confident enough to answer DIRECT without asking
  * M2 to classify. Deliberately narrow: a clear editing task, or a trivial
@@ -189,10 +193,16 @@ const QUESTION_OPINION = /怎么看|如何看待|如何评价|怎么评价|评�
  * classification, with the local score kept only as a fallback.
  * @param goal - the user's request text.
  * @param score - the Stage-A score (0–21).
+ * @param prevAnswerChars - length of the answer the previous turn delivered.
  * @returns true when the turn may skip M2 classification and run DIRECT.
  */
-export function confidentDirect(goal: string, score: number): boolean {
+export function confidentDirect(goal: string, score: number, prevAnswerChars = 0): boolean {
   if (executionEditTask(goal)) return true
+  // A short follow-up to a long orchestrated answer ("继续", "再看看") is a
+  // continuation instruction on substantial work, not a trivial turn: what it
+  // continues is part of the work. Only an explicit edit task stays
+  // confidently direct in that case.
+  if (prevAnswerChars >= CONTINUATION_ANSWER_CHARS) return false
   const chars = goal.trim().length
   return score === 0 && chars <= 12 && !QUESTION_OPINION.test(goal)
 }

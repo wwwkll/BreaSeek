@@ -79,7 +79,7 @@ import type { StrategicPhase, StrategicPlan } from './strategic.ts'
 import { emptySharedState, mergeSharedState, noteEditorial as noteEditorialFindings } from './sharedstate.ts'
 import type { SharedCognitiveState } from './sharedstate.ts'
 import { updateTaskQueue, validateTaskGraph, approvedAhead, blockedTasks, dependenciesSatisfied, nextAdmissible } from './queue.ts'
-import { classify, confidentDirect, directEscalationSignal, parseClassification, remainingComplexity, researchRequested, stabilityAllows } from './complexity.ts'
+import { classify, confidentDirect, CONTINUATION_ANSWER_CHARS, directEscalationSignal, parseClassification, remainingComplexity, researchRequested, stabilityAllows } from './complexity.ts'
 import type { ComplexityAssessment, RemainingInput } from './complexity.ts'
 import { asDirection, transitionAllowed } from './direction.ts'
 import type { CognitiveDirection } from './direction.ts'
@@ -1045,7 +1045,10 @@ export class Orchestrator {
     // level first; the provisional mode only stands if that call fails. M1 opens
     // concurrently and the first boundary waits for the classification to land.
     // A configured pin (score < 0) is an explicit override and is never classified.
-    const shouldClassify = this.config.fastClassify && activation.score >= 0 && !confidentDirect(resolved, activation.score)
+    // A short follow-up to a long orchestrated answer must not be waved
+    // through as trivial: the previous turn's scale is part of the request.
+    const shouldClassify = this.config.fastClassify && activation.score >= 0
+      && !confidentDirect(resolved, activation.score, state.lastTurn?.answerChars ?? 0)
     if (shouldClassify) {
       turn.classifyPending = true
       this.tracer.record(this.sid(state.agent), 'cog/classify-start', {
@@ -3572,16 +3575,23 @@ export class Orchestrator {
       const contextText = goalBlock(turn.goal, turn.goalVersion)
         + (indexText !== '' ? '\n\n### Cognitive history index (prior turns, summary only)\n' + indexText : '')
       const context = this.fitText(contextText, Math.floor(budget * 0.5))
+      // A short message right after a long orchestrated answer ("继续") means
+      // nothing on its own; tell the classifier what it continues.
+      const prevAnswer = state.history[state.history.length - 1]?.answer ?? ''
+      const continuation = prevAnswer.length >= CONTINUATION_ANSWER_CHARS
+        ? `The previous turn just delivered a long orchestrated answer (its user goal: "${(state.history[state.history.length - 1]?.goal ?? '').slice(0, 80)}"). This message is likely a follow-up instruction on that answer; judge the work it actually needs, not its length alone.`
+        : undefined
       this.tracer.record(this.sid(state.agent), 'cog/classify-context', {
         turn: turn.turn,
         contextChars: context.length,
         historyRecords: records.length,
         historyIndexChars: indexText.length,
+        continuation: continuation !== undefined,
       })
       const reply = await this.planner.plan({
         messages: [
           deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user', content: [{ type: 'text', text: context }] }),
-          deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user', content: [{ type: 'text', text: classifyBlock(turn.goal, turn.activation.score, turn.activation.reason) }] }),
+          deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user', content: [{ type: 'text', text: classifyBlock(turn.goal, turn.activation.score, turn.activation.reason, continuation) }] }),
         ],
         system: CLASSIFY_SYSTEM_PROMPT,
         provider: route.provider,

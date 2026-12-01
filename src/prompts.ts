@@ -78,8 +78,8 @@ Modes:
 An open opinion or evaluation question is at least ASSISTED even when short and even when a keyword score is 0. A short question can need much work; a sophisticated topic can need almost none. The accompanying program score is a hint only — override it whenever the actual work differs. Do not plan tasks here; only classify.`
 
 /** The user message for a fast classification call. */
-export function classifyBlock(goal: string, score: number, reason: string): string {
-  return `Classify this request.\n\nUser request:\n${goal}\n\nProgram score (hint only): ${score}/21 — ${reason}\n\nReturn the JSON classification.`
+export function classifyBlock(goal: string, score: number, reason: string, continuation?: string): string {
+  return `Classify this request.\n\nUser request:\n${goal}\n${continuation === undefined ? '' : `\nContext: ${continuation}\n\n`}\nProgram score (hint only): ${score}/21 — ${reason}\n\nReturn the JSON classification.`
 }
 
 /** Narrative rules shared by every M1 part: one author, visible structure, no leaks. */
