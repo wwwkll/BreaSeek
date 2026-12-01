@@ -58,14 +58,144 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Fullscreen original-image viewer: the same interaction the harness
+     * composer attachments offer (click a thumbnail, inspect the original,
+     * close with Esc or a click outside). Wheel zooms, drag pans when zoomed,
+     * double-click resets. Drawn as a plain fixed overlay so it needs no
+     * portal, no harness component and no build step.
+     */
+    const LIGHTBOX_SCALE_MIN = 1
+    const LIGHTBOX_SCALE_MAX = 12
+    const LIGHTBOX_HINT = '滚轮缩放 · 拖动平移 · 双击复位 · Esc 或点击空白关闭'
+
+    function Lightbox(props) {
+      const [scale, setScale] = React.useState(1)
+      const [offset, setOffset] = React.useState({ x: 0, y: 0 })
+      const dragRef = React.useRef(null)
+      const stageRef = React.useRef(null)
+
+      // Esc closes; the page behind must not scroll while the overlay is up.
+      React.useEffect(() => {
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            props.onClose()
+          } else if (event.key === '0') {
+            setScale(1)
+            setOffset({ x: 0, y: 0 })
+          }
+        }
+        window.addEventListener('keydown', onKey, true)
+        const previousOverflow = document.documentElement.style.overflow
+        document.documentElement.style.overflow = 'hidden'
+        return () => {
+          window.removeEventListener('keydown', onKey, true)
+          document.documentElement.style.overflow = previousOverflow
+        }
+      }, [props.onClose])
+
+      // React attaches wheel handlers passively, so the zoom listener is
+      // registered directly with the non-passive option it needs.
+      React.useEffect(() => {
+        const stage = stageRef.current
+        if (!stage) return undefined
+        const onWheel = (event) => {
+          event.preventDefault()
+          const factor = Math.pow(1.0015, -event.deltaY)
+          setScale((current) => {
+            const next = Math.min(LIGHTBOX_SCALE_MAX, Math.max(LIGHTBOX_SCALE_MIN, current * factor))
+            if (next === LIGHTBOX_SCALE_MIN) setOffset({ x: 0, y: 0 })
+            return next
+          })
+        }
+        stage.addEventListener('wheel', onWheel, { passive: false })
+        return () => { stage.removeEventListener('wheel', onWheel) }
+      }, [])
+
+      const pannable = scale > 1
+      const onPointerDown = (event) => {
+        if (!pannable) return
+        dragRef.current = { x: event.clientX - offset.x, y: event.clientY - offset.y }
+        try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* pointer already gone */ }
+      }
+      const onPointerMove = (event) => {
+        if (!dragRef.current) return
+        setOffset({ x: event.clientX - dragRef.current.x, y: event.clientY - dragRef.current.y })
+      }
+      const onPointerUp = () => { dragRef.current = null }
+      const onDoubleClick = () => {
+        if (scale === 1) setScale(2.5)
+        else { setScale(1); setOffset({ x: 0, y: 0 }) }
+      }
+
+      return h('div', {
+        role: 'dialog',
+        'aria-label': '图片查看',
+        onClick: props.onClose,
+        style: {
+          position: 'fixed', inset: 0, zIndex: 2147483000,
+          background: 'rgba(0,0,0,0.78)', display: 'flex',
+          flexDirection: 'column', alignItems: 'center',
+        },
+      },
+      h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', gap: '12px',
+          padding: '10px 16px', color: 'rgba(255,255,255,0.85)',
+          fontSize: '12px', userSelect: 'none',
+        },
+      },
+      h('span', null, LIGHTBOX_HINT),
+      h('button', {
+        type: 'button',
+        'aria-label': '关闭图片查看',
+        onClick: (event) => { event.stopPropagation(); props.onClose() },
+        style: {
+          border: '1px solid rgba(255,255,255,0.35)', background: 'transparent',
+          color: 'rgba(255,255,255,0.9)', borderRadius: '6px',
+          width: '26px', height: '26px', fontSize: '14px', cursor: 'pointer', lineHeight: 1,
+        },
+      }, '×')),
+      h('div', {
+        ref: stageRef,
+        onClick: (event) => { if (event.target === event.currentTarget) props.onClose() },
+        style: {
+          flex: 1, width: '100%', overflow: 'hidden',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          cursor: pannable ? 'grab' : 'zoom-out',
+        },
+      },
+      h('img', {
+        src: props.src,
+        alt: props.alt || '图片',
+        draggable: false,
+        onClick: (event) => { event.stopPropagation(); if (!pannable) props.onClose() },
+        onDoubleClick,
+        onPointerDown,
+        onPointerMove,
+        onPointerUp,
+        onPointerCancel: onPointerUp,
+        style: {
+          maxWidth: '94vw', maxHeight: '88vh', objectFit: 'contain',
+          transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
+          transformOrigin: 'center center',
+          transition: dragRef.current ? 'none' : 'transform 120ms ease-out',
+          userSelect: 'none',
+        },
+      })))
+    }
+
+    /**
      * One durable chart image, loaded through the Gateway-authorized loader the
      * Tool owner supplies. Rendering it directly (instead of routing it through
      * the generic ToolRow disclosure) is what makes the published chart card
-     * visible by default rather than collapsed.
+     * visible by default rather than collapsed. Clicking the loaded image opens
+     * the fullscreen original viewer.
      */
     function PublishedChartImage(props) {
       const [src, setSrc] = React.useState('')
       const [error, setError] = React.useState('')
+      const [open, setOpen] = React.useState(false)
       React.useEffect(() => {
         let live = true
         setSrc('')
@@ -81,9 +211,12 @@ window.__ModuleLoader__.load({
       }, [props.attachment, props.loadImage])
       if (error !== '') return h('div', { style: { fontSize: '12px', color: '#d9534f' } }, '图片加载失败：' + error)
       if (src === '') return h('div', { style: { fontSize: '12px', opacity: 0.7 } }, '图片加载中…')
-      return h('img', {
+      return h(React.Fragment, null,
+      h('img', {
         src,
         alt: (props.attachment && props.attachment.name) || '图表',
+        title: '点击放大查看',
+        onClick: () => setOpen(true),
         style: {
           display: 'block',
           width: '100%',
@@ -93,8 +226,51 @@ window.__ModuleLoader__.load({
           // full width and lose its height, which reads as horizontal stretching.
           maxHeight: 'none',
           borderRadius: '8px',
+          cursor: 'zoom-in',
         },
-      })
+      }),
+      open && h(Lightbox, { src, alt: (props.attachment && props.attachment.name) || '图表', onClose: () => setOpen(false) }))
+    }
+
+    /**
+     * Tool view for the other image-bearing tools (`draw_chart`, `svg_figure`,
+     * `web_image`): the generic disclosure flattens image blocks to JSON, so
+     * claiming their keys turns every plugin image into a visible, zoomable
+     * gallery instead. The shapes mirror PublishChartRow: a running call shows
+     * a placeholder, a failed call its error text, and a settled call its
+     * summary plus one zoomable image per image block.
+     */
+    function ImagesToolRow(props) {
+      const block = props.block
+      const content = block && Array.isArray(block.content) ? block.content : []
+      const images = content
+        .filter((part) => part && part.type === 'image' && part.attachment)
+        .map((part) => part.attachment)
+      const texts = content
+        .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text)
+      if (props.phase !== 'result') {
+        return h('div', { style: { padding: '4px 2px', fontSize: '12px', opacity: 0.7 } }, '图片生成中…')
+      }
+      if (block && block.isError) {
+        return h('div', { style: { padding: '4px 2px', fontSize: '12px', color: '#d9534f' } },
+          texts.join(' ') || '图片未生成')
+      }
+      const summary = texts[0]
+      return h('div', {
+        style: {
+          display: 'flex', flexDirection: 'column', gap: '6px',
+          padding: '6px 2px 2px', maxWidth: '100%',
+        },
+      },
+      summary !== undefined && h('div', { style: { fontSize: '12px', fontWeight: 600 } }, summary),
+      ...images.map((attachment, index) => h(PublishedChartImage, {
+        key: String((attachment && attachment.attachmentId) || index),
+        attachment,
+        loadImage: props.loadImage,
+      })),
+      images.length === 0 && h('div', { style: { fontSize: '12px', opacity: 0.7 } },
+        texts.join(' ') || '（无图片返回）'))
     }
 
     /**
@@ -391,7 +567,23 @@ window.__ModuleLoader__.load({
         const installToolView = () => {
           if (disposeToolView) return () => undefined
           try {
-            disposeToolView = ctx.slots.register({ name: 'tool.call.toolview', key: 'publish_chart' }, PublishChartRow)
+            // One keyed row per image-bearing tool: publish_chart keeps its
+            // compact "见图" copy, the other three claim the generic fallback
+            // so their image blocks render as a zoomable gallery instead of
+            // flattened JSON.
+            const rows = [
+              ['publish_chart', PublishChartRow],
+              ['draw_chart', ImagesToolRow],
+              ['svg_figure', ImagesToolRow],
+              ['web_image', ImagesToolRow],
+            ]
+            const disposers = rows.map(([key, row]) =>
+              ctx.slots.register({ name: 'tool.call.toolview', key }, row))
+            disposeToolView = () => {
+              for (const off of disposers) {
+                try { off() } catch { /* already disposed */ }
+              }
+            }
             report.toolView = true
             return () => {
               try { if (disposeToolView) disposeToolView() } catch { /* already disposed */ }
@@ -400,7 +592,7 @@ window.__ModuleLoader__.load({
             }
           } catch (error) {
             report.error = 'toolview: ' + String((error && error.message) || error)
-            try { console.error('cog-1: cannot register publish_chart tool view', error) } catch { /* noop */ }
+            try { console.error('cog-1: cannot register the image tool views', error) } catch { /* noop */ }
             return undefined
           }
         }
