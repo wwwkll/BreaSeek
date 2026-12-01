@@ -498,11 +498,23 @@ export class Orchestrator {
         } catch {
           /* evidence collection must never break the step */
         }
-        if (addition !== null && decision !== null && decision.kind === 'enter' && Array.isArray(decision.messages)) {
-          if (this.config.diagnosticTrace) this.tracer.record(this.sid(payload.agent), 'cog/pre-step-injection', {
+        if (decision !== null && decision.kind === 'enter' && Array.isArray(decision.messages)) {
+          if (addition !== null && this.config.diagnosticTrace) this.tracer.record(this.sid(payload.agent), 'cog/pre-step-injection', {
             turn: payload.turn, step: payload.step, message: addition,
           })
-          return { ...decision, messages: [...decision.messages, addition] }
+          const current = this.states.get(payload.agent)?.turn
+          const previousReasoning = this.config.enabled && current?.turn === payload.turn && payload.step > 1
+            ? current.observer.reasoningForStep(payload.step - 1)
+            : ''
+          const messages = [...decision.messages]
+          if (addition !== null) messages.push(addition)
+          if (previousReasoning !== '') {
+            messages.push(internalMessage(
+              `Use this reasoning from your immediately preceding step as working context for the same answer. Follow the current task and continuation instructions, and keep this working context out of the final answer.\n${JSON.stringify(previousReasoning)}`,
+              { kind: 'continuation', form: 'notice', part: 0, total: 0, summary: '承接上一段思考' },
+            ))
+          }
+          if (messages.length > decision.messages.length) return { ...decision, messages }
         }
         return decision
       }),
@@ -1308,7 +1320,7 @@ export class Orchestrator {
     const turn = state?.turn
     if (state === undefined || turn === undefined || turn === null) return
     const frame = payload.frame as AssistantStreamFrame
-    if (frame.type === 'start' && frame.turn !== undefined && frame.turn !== turn.turn) return
+    if (frame.turn !== undefined && frame.turn !== turn.turn) return
     const change = turn.observer.feed(frame, Date.now())
     if (change.abandoned) {
       turn.observationEpoch += 1

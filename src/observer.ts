@@ -38,6 +38,9 @@ export class StreamObserver {
   private liveVisible = new VisibleBodyCounter()
   /** Text of the attempt currently streaming. */
   private live = ''
+  private liveReasoning = ''
+  private reasoningStep = 0
+  private committedReasoning: string[] = []
   private attemptId = ''
   private revision = -1
   private nextIndex = 0
@@ -56,6 +59,9 @@ export class StreamObserver {
     this.committedVisible = new VisibleBodyCounter()
     this.liveVisible = new VisibleBodyCounter()
     this.live = ''
+    this.liveReasoning = ''
+    this.reasoningStep = 0
+    this.committedReasoning = []
     this.attemptId = ''
     this.revision = -1
     this.nextIndex = 0
@@ -90,6 +96,7 @@ export class StreamObserver {
       this.nextIndex = 0
       this.currentStep = frame.step ?? 0
       this.live = ''
+      this.liveReasoning = ''
       this.liveVisible = this.committedVisible.clone()
       return { started: true, ended: false, addedTokens: 0, firstToken: false, abandoned }
     }
@@ -103,7 +110,16 @@ export class StreamObserver {
         this.attemptTokens = 0
         this.live = ''
         this.liveVisible = this.committedVisible.clone()
-      } else { this.commitLive(); this.attemptTokens = 0 }
+      } else {
+        this.commitLive()
+        this.attemptTokens = 0
+        if (outcome?.kind === 'committed' && this.liveReasoning.trim() !== '') {
+          if (this.reasoningStep !== this.currentStep) this.committedReasoning = []
+          this.reasoningStep = this.currentStep
+          this.committedReasoning.push(this.liveReasoning)
+        }
+      }
+      this.liveReasoning = ''
       return { started: false, ended: true, addedTokens: 0, firstToken: false, abandoned: outcome?.kind === 'abandoned' }
     }
     const chunk = frame.chunk
@@ -122,6 +138,7 @@ export class StreamObserver {
       }
       return { started: false, ended: false, addedTokens: 0, firstToken: false }
     }
+    if (chunk.type === 'reasoning-delta') this.liveReasoning += String(chunk.text ?? '')
     if (chunk.type !== 'text-delta') return { started: false, ended: false, addedTokens: 0, firstToken: false }
     const text = String(chunk.text ?? '')
     if (text === '') return { started: false, ended: false, addedTokens: 0, firstToken: false }
@@ -148,6 +165,9 @@ export class StreamObserver {
   /** Full user-visible answer text of this turn, including the live attempt. */
   /** Durable delivered text; abandoned attempts never contribute to pressure. */
   get deliveredAnswer(): string { return this.committed }
+  reasoningForStep(step: number): string {
+    return this.reasoningStep === step ? this.committedReasoning.join('\n\n') : ''
+  }
 
   /** Preserve message boundaries when interpreting Markdown headings. */
   get deliveredArticle(): string { return this.committedParts.join('\n') }
