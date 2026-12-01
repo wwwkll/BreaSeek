@@ -34,6 +34,7 @@ from sequence import sequence
 from chart_style import typography, wrap_label
 from layout_guard import enforce
 import graph_guard
+import mindmap_draw
 
 if os.environ.get('CARTOPY_DATA_DIR'):
     cartopy.config['data_dir'] = Path(os.environ['CARTOPY_DATA_DIR'])
@@ -82,6 +83,20 @@ def categories(d, key='values'):
 
 def graph_png(kind, data, lang):
     fonts = typography(lang)
+    if kind == 'mindmap':
+        # Graphviz pins every edge leaving a node to one port point, so
+        # sibling branches overlap near their parent; mindmaps are laid out
+        # and drawn directly instead (tidy tree + XMind-style bezier limbs).
+        png = mindmap_draw.render_png(data, fonts)
+        report = {'engine': 'matplotlib-tidy-tree', 'rounds': 1, 'actions': [], 'residual': []}
+    else:
+        png, report = _dot_png(kind, data, fonts)
+    if not png.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise ValueError('Graphviz: renderer did not return a PNG')
+    return plt.imread(io.BytesIO(png), format='png'), report
+
+
+def _dot_png(kind, data, fonts):
     candidates = [os.environ.get('BREASEEK_DOT'),
                   str(Path(os.environ.get('LOCALAPPDATA', '')) / 'BreaSeek/graphviz/bin/dot.exe'),
                   str(ROOT.parent / '_logs/gv/graphviz/bin/dot.exe')]
@@ -99,10 +114,7 @@ def graph_png(kind, data, lang):
             raise ValueError('Graphviz: ' + result.stderr.decode('utf-8', 'replace')[:500])
         return result.stdout
 
-    png, report = graph_guard.enforce_graph(kind, data, fonts, runner)
-    if not png.startswith(b'\x89PNG\r\n\x1a\n'):
-        raise ValueError('Graphviz: renderer did not return a PNG')
-    return plt.imread(io.BytesIO(png), format='png'), report
+    return graph_guard.enforce_graph(kind, data, fonts, runner)
 
 
 def render(spec, output):
