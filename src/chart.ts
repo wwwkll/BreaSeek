@@ -17,7 +17,7 @@ export const CHART_TYPES = [
   'fit', 'density', 'violin', 'box', 'forest', 'heatmap', 'state_bands',
   'small_multiples', 'waterfall', 'quadrant', 'marginal', 'inset', 'pie', 'donut',
   'map_points', 'map_density', 'choropleth', 'flow', 'decision', 'architecture',
-  'state_machine', 'dependency', 'tree', 'sequence', 'gantt',
+  'state_machine', 'dependency', 'tree', 'mindmap', 'sequence', 'gantt',
 ] as const
 const numbers = { type: 'array', items: { type: 'number' }, minItems: 1, maxItems: 10000 }
 const strings = { type: 'array', items: { type: 'string', maxLength: 200 }, minItems: 1, maxItems: 100 }
@@ -55,7 +55,7 @@ for (const type of CHART_TYPES) {
     props = { lon: numbers, lat: numbers, values: numbers, extent: { ...numbers, minItems: 4, maxItems: 4 } }; required = ['lon', 'lat', 'values']
   } else if (type === 'choropleth') {
     props = { features: list(object({ name: str, value: num, coordinates: list({ ...numbers, minItems: 2, maxItems: 2 }, 1000) }, ['name', 'value', 'coordinates'])), extent: { ...numbers, minItems: 4, maxItems: 4 } }; required = ['features']
-  } else if (['flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree'].includes(type)) {
+  } else if (['flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree', 'mindmap'].includes(type)) {
     props = {
       nodes: list(object({ id: str, label: str, kind: { type: 'string', enum: ['process', 'decision', 'start', 'end'] }, group: str }, ['id', 'label']), 60),
       edges: list(object({ from: str, to: str, label: str, dashed: { type: 'boolean' } }, ['from', 'to']), 120),

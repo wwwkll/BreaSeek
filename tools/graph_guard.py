@@ -14,7 +14,106 @@ TOL = 2.0
 DPI = 160
 
 
+def _tint(hex_color, factor=.84):
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    mix = lambda c: int(c + (255 - c) * factor)
+    return f'#{mix(r):02X}{mix(g):02X}{mix(b):02X}'
+
+
+def _mindmap_lines(data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep):
+    """XMind-style mind map: root centered, branches radiating left and right,
+    each top-level branch in its own color, curved edges without arrowheads.
+
+    Layout trick inside plain dot: rankdir=LR; edges on the right point
+    parent->child while edges on the left are reversed (child->parent), so the
+    root ends up between the two sides at the middle rank."""
+    nodes = data['nodes']
+    ids = [n['id'] for n in nodes]
+    if len(set(ids)) != len(ids):
+        raise ValueError('node ids must be unique')
+    quote = lambda s: json.dumps(str(s), ensure_ascii=False)
+    lookup = {n: f'n{i}' for i, n in enumerate(ids)}
+    parent, children = {}, {}
+    for e in data['edges']:
+        if e['from'] not in lookup or e['to'] not in lookup:
+            raise ValueError('edge endpoints must name existing nodes')
+        if e['to'] in parent:
+            raise ValueError('mindmap needs a tree: each node may have at most one parent')
+        parent[e['to']] = e['from']
+        children.setdefault(e['from'], []).append(e['to'])
+    roots = [nid for nid in ids if nid not in parent]
+    if len(roots) != 1:
+        raise ValueError('mindmap needs exactly one root: one node with no incoming edge')
+    root = roots[0]
+    seen = set()
+
+    def walk(nid):
+        if nid in seen:
+            raise ValueError('mindmap needs a tree: edges must not form a cycle')
+        seen.add(nid)
+        for c in children.get(nid, []):
+            walk(c)
+
+    walk(root)
+    if len(seen) != len(ids):
+        raise ValueError('mindmap needs one connected tree; nodes unreachable from the root are not allowed')
+
+    def subtree(nid):
+        return 1 + sum(subtree(c) for c in children.get(nid, []))
+
+    # Split the root's children into two halves balanced by subtree size.
+    kids = children.get(root, [])
+    if not kids:
+        raise ValueError('mindmap needs at least one branch under the root')
+    total, acc, split_at = sum(subtree(k) for k in kids), 0, 0
+    for i, k in enumerate(kids):
+        acc += subtree(k)
+        split_at = i + 1
+        if acc * 2 >= total:
+            break
+    side, branch_color = {}, {}
+
+    def assign(nid, s, color):
+        side[nid] = s
+        branch_color[nid] = color
+        for c in children.get(nid, []):
+            assign(c, s, color)
+
+    for i, k in enumerate(kids):
+        assign(k, 'L' if i < split_at else 'R', S.ACADEMIC[i % len(S.ACADEMIC)])
+
+    font = fonts.font + ' Bold'
+    lines = ['digraph G {',
+             f'graph [rankdir=LR,splines=curved,bgcolor="white",dpi={DPI},nodesep={nodesep},ranksep={ranksep}];',
+             f'node [shape=box,style="rounded,filled",fontname={quote(font)},fontsize={fonts.body},'
+             f'fillcolor={quote(S.GREY["fill"])},color={quote(S.GREY["line"])},fontcolor={quote(S.GREY["text"])},penwidth=.9,margin=".18,.1"];',
+             f'edge [dir=none,fontname={quote(fonts.font)},fontsize={edge_fs},color={quote(S.GREY["line"])},fontcolor={quote(S.GREY["text"])},penwidth=1.3];']
+    for n in nodes:
+        nid = n['id']
+        if nid == root:
+            attrs = (f'shape=ellipse,fillcolor={quote(S.ACADEMIC[3])},fontcolor=white,'
+                     f'fontsize={fonts.body + 2},penwidth=1.2')
+        else:
+            color = branch_color[nid]
+            attrs = f'fillcolor={quote(_tint(color))},color={quote(color)}'
+        lines.append(f'{lookup[nid]} [label={quote(wrap_label(n["label"], node_cols))},{attrs}];')
+    edge_texts = []
+    for e in data['edges']:
+        text = wrap_label(e.get('label', ''), edge_cols)
+        edge_texts.append(text)
+        label_attr = f'label=<{_html_label(text)}>, ' if text.strip() else ''
+        # Left-side edges are reversed so both sides radiate from the root.
+        src, dst = (e['to'], e['from']) if side.get(e['to']) == 'L' else (e['from'], e['to'])
+        color = branch_color.get(e['to'], S.GREY['line'])
+        lines.append(f'{lookup[src]} -> {lookup[dst]} [{label_attr}color={quote(color)},'
+                     f'style={"dashed" if e.get("dashed") else "solid"}];')
+    lines.append('}')
+    return '\n'.join(lines), edge_texts
+
+
 def build_dot(kind, data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep):
+    if kind == 'mindmap':
+        return _mindmap_lines(data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep)
     nodes = data['nodes']
     ids = [n['id'] for n in nodes]
     if len(set(ids)) != len(ids):

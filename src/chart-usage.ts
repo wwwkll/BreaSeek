@@ -449,6 +449,24 @@ n×n 方格，颜色深浅和正负对应数值（发散色标），格内写数
 例子：需求"指标拆解体系"。data={"nodes":[{"id":"r","label":"GMV"},{"id":"a","label":"客单价"},{"id":"b","label":"订单量"}],"edges":[{"from":"r","to":"a"},{"from":"r","to":"b"}],"direction":"TB"}。
 字段：见下方共同字段。`,
   },
+  mindmap: {
+    name: '脑图',
+    brief: '总结梳理、围绕一个中心对称展开',
+    block: `### mindmap（脑图）
+画面（根居中，分支向左右两侧辐射，每条主枝一个颜色，曲线连接，无箭头）：
+              [主题]
+     ┌───────┴───────┐
+ [分支一]          [分支二]
+  /    \\            /    \\
+[要点] [要点]   [要点] [要点]
+何时用：对一段内容做总结梳理、知识框架、读书笔记、把"几个方面各自展开"画成一张对称的全景图；用户提到"画个脑图/思维导图"时优先选它。
+不要用于：有先后过程（flow）；有判断分支（decision）；有横向依赖（dependency）；强调从上往下的层级归属时用 tree 更直观。
+结构要求：必须恰好一个根（没有任何边指入的节点）；每个节点最多一个父节点；全部节点必须连通，不能有孤立节点或回路。
+布局：引擎自动把根的子分支按子树大小均分到左右两侧，不能指定坐标或方向（direction 字段无效）；节点上的 kind 字段无效（一律圆角矩形，根为椭圆）。分支颜色由引擎按主枝分配，无需指定。
+节点建议：≤30 个；主枝 4～8 条最清晰；label 短语化，不要写整句。
+例子：需求"把上面讲的内容总结成脑图"。data={"nodes":[{"id":"r","label":"小程序分享"},{"id":"a","label":"入口与活跃"},{"id":"b","label":"权限梳理"},{"id":"a1","label":"朋友圈预览"},{"id":"a2","label":"聊天发送"},{"id":"b1","label":"页面权限"},{"id":"b2","label":"接口权限"}],"edges":[{"from":"r","to":"a"},{"from":"r","to":"b"},{"from":"a","to":"a1"},{"from":"a","to":"a2"},{"from":"b","to":"b1"},{"from":"b","to":"b2"}]}。
+字段：nodes/edges 见下方共同字段；edges 的 label 很少用（脑图连线不带说明），dashed 可用。`,
+  },
   sequence: {
     name: '时序图',
     brief: '多角色按时间的消息往来',
@@ -496,20 +514,21 @@ export const XY_TABLE = `### data 都是 x、y 的七种图，怎么选
 | 用两条分割线把对象分成四类区域 | quadrant | 两个维度和分割线都有依据；点不能标名字 |`
 
 /** 六种 Graphviz 关系图怎么选。 */
-export const GRAPH_TABLE = `### 六种关系图，怎么选
+export const GRAPH_TABLE = `### 七种关系图，怎么选
 | 内容是…… | 选 | 特征 |
 |---|---|---|
 | 步骤先后、输入→处理→输出、因果传导链 | flow | 线性/分叉少的箭头链 |
 | 有判断条件、走不同分支 | decision | 菱形判断节点，边上写"是/否" |
 | 系统由哪些模块组成、怎么连接 | architecture | 用 group 圈出子系统，不分先后 |
 | 逐层展开、没有回路 | tree | 组织/分类/指标拆解 |
+| 一层一层展开、分支要围绕中心对称呈现 | mindmap | 根居中、左右辐射，每条主枝一个颜色 |
 | 谁依赖谁 | dependency | 允许横向连接 |
 | 一个对象在有限状态间迁移 | state_machine | 状态是椭圆，边上是触发事件 |
 | 多个角色/系统按时间先后的来回调用 | sequence | 不是 Graphviz，单独一型 |`
 
 /** Graphviz 六型的共同字段与提醒，注入在每个关系图块之前。 */
-export const GRAPH_COMMON = `### 关系图共同说明（flow / decision / architecture / tree / dependency / state_machine）
-共同字段：nodes=[{id 唯一标识, label 显示文字, kind 可选 process/decision/start/end, group 可选分组名}] ≤60；edges=[{from, to（必须是已有 id）, label 可选, dashed 可选}] ≤120；direction LR/TB 可选（flow/decision/dependency/state_machine 默认 LR，architecture/tree 默认 TB）。
+export const GRAPH_COMMON = `### 关系图共同说明（flow / decision / architecture / tree / mindmap / dependency / state_machine）
+共同字段：nodes=[{id 唯一标识, label 显示文字, kind 可选 process/decision/start/end, group 可选分组名}] ≤60；edges=[{from, to（必须是已有 id）, label 可选, dashed 可选}] ≤120；direction LR/TB 可选（flow/decision/dependency/state_machine 默认 LR，architecture/tree 默认 TB；mindmap 忽略 direction，固定左右辐射）。
 节点默认圆角矩形；decision 是菱形，start 椭圆，end 在状态机里是双圈；group 相同的节点被带标题的框圈起来；长标签自动换行。
 通用提醒：布局由引擎决定，不能指定坐标；节点尽量 ≤15 个，超过就拆图或改用 svg_figure；边上文字写条件/动作。`
 
@@ -529,7 +548,7 @@ export const CATALOG_RULES = `### 通用规则
 /** Family a type belongs to; controls which common text is prepended. */
 export function familyOf(type: string): 'xy' | 'graph' | 'map' | undefined {
   if (['scatter', 'bubble', 'fit', 'density', 'marginal', 'inset', 'quadrant'].includes(type)) return 'xy'
-  if (['flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree'].includes(type)) return 'graph'
+  if (['flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree', 'mindmap'].includes(type)) return 'graph'
   if (['map_points', 'map_density', 'choropleth'].includes(type)) return 'map'
   return undefined
 }

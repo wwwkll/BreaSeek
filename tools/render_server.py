@@ -149,7 +149,7 @@ def render(spec, output):
             M.add_colorbar(fig, ax, mark, spec.get('ylabel', texts['Value']), spec=p)
         else:
             fig, ax = plt.subplots(figsize=p.figsize)
-            if kind in ('flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree'):
+            if kind in ('flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree', 'mindmap'):
                 img, graph_report = graph_png(kind, d, lang)
                 # Canvas aspect follows the layout; avoid large blank bands.
                 # Cap the canvas so the published image stays below the ~4096 px
@@ -298,7 +298,7 @@ def render(spec, output):
                         zoom.scatter(x, y, color=S.ACADEMIC[3], s=10)
                 else:
                     raise ValueError('unknown chart type: ' + kind)
-            if kind not in ('pie', 'donut', 'sequence', 'flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree', 'small_multiples'):
+            if kind not in ('pie', 'donut', 'sequence', 'flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree', 'mindmap', 'small_multiples'):
                 grid_axis = 'x' if kind in ('barh', 'forest', 'gantt') else 'y'
                 S.clean_axes(ax, grid_axis=None if kind == 'heatmap' else grid_axis, box=kind == 'heatmap')
                 ax.set_xlabel(spec.get('xlabel', texts['X']), fontsize=fonts.body)
