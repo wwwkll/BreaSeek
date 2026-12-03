@@ -4,7 +4,9 @@
 
 BreaSeek 是 DeepSeek Harness 的插件。打开输入框下方的 BreaSeek 开关，像平常一样发消息即可；系统会自动判断任务复杂度，选择直接回答、轻量规划或完整多章节编排，你不需要自己选模式。
 
-> 当前版本 v3.29 · 许可证 [PolyForm Noncommercial 1.0.0](./LICENSE)（源码公开，禁止商业使用）
+> 当前版本 v3.30 · 许可证 [PolyForm Noncommercial 1.0.0](./LICENSE)（源码公开，禁止商业使用）
+>
+> 逐期修改记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 它解决什么问题
 
