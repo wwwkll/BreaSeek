@@ -254,7 +254,7 @@ export const SVG_FIGURE_GUIDE = `# 自由示意图指南
 
 - 工具会把示意图渲染成图片并直接返回给你；先看这张图。
 - 满意就调用 \`publish_chart()\`（不传参数）发布；不满意、画错或与正文不一致，就立即重新调用 \`svg_figure\` 重画。
-- 不能只写文字放弃，不能写 SVG 源码、绝对路径或 Markdown 图片行代替发布。
+- 不能只写文字放弃，不能写 SVG 源码、绝对路径或 Markdown 图片行代替发布。本地文件名在对话里无法解析，只会显示「图片无法预览」；图片的位置由 publish_chart 的调用时机决定。
 - 如果工具拒绝，按错误修正 SVG 后重试；不要无限重试，也不要跳过图形直接交付源码。`
 
 const FIGURE_IMAGE_SCHEMA = {
@@ -315,7 +315,7 @@ export function registerSvgFigureTool(ctx: any, drafts: VisualDraftStore, direct
       render: (_args: unknown, value: any) => [
         {
           type: 'text',
-          text: `待审示意图 ${value.chart_id} 已生成。请直接查看这张图：满意就调用 publish_chart（不传参数）发布；不满意就重新调用 svg_figure 重画。如果判断图画错了或不适合当前段落，必须立即重画，不能只写文字结束。不要写 SVG 源码、图片路径或 Markdown 图片行。`,
+          text: '待审示意图已生成。请直接查看这张图：满意就调用 publish_chart（不传参数）发布；不满意就重新调用 svg_figure 重画。如果判断图画错了或不适合当前段落，必须立即重画，不能只写文字结束。发布后图片以附件形式贴在 publish_chart 的调用位置；不要写 SVG 源码、图片路径或 Markdown 图片行——本地文件名在对话里无法解析，用户只会看到「图片无法预览」。',
         },
         ...value.image === undefined ? [] : [{ type: 'image', attachment: value.image }],
       ],
@@ -336,13 +336,14 @@ export function registerSvgFigureTool(ctx: any, drafts: VisualDraftStore, direct
         })
         const value = {
           chart_id: saved.id,
+          // Same rule as draw_chart: never expose the on-disk file name to the
+          // model; a Markdown line citing it renders as an unresolvable path.
           image: {
             attachmentId: ref.attachmentId,
             mediaType: ref.mediaType,
             bytes: ref.bytes,
             width: ref.width,
             height: ref.height,
-            ...ref.name === undefined ? {} : { name: ref.name },
           },
         }
         drafts.set(exec, value)

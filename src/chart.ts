@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { figureMarkdown } from './figure.ts'
 import { DRAWING_GUIDE } from './visual.ts'
-import { VisualDraftStore, guideSeen, gateable } from './visual-draft.ts'
+import { VisualDraftStore, guideSeen, gateable, lastPublishedChart, recordPublished } from './visual-draft.ts'
 import { CHART_USAGE, CATALOG_RULES, GRAPH_COMMON, MAP_COMMON, XY_TABLE, GRAPH_TABLE, familyOf, familyTable } from './chart-usage.ts'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
@@ -225,7 +225,7 @@ export const CHART_TOOL_DESCRIPTION = '用于生成可直接展示给用户的�
   + '标准图表无法表达的定性机制、空间形态、自由关系或综合示意，改用 svg_figure；首次使用 svg_figure 前先调用 svg_figure_guide。'
   + '如果已经决定使用图形表达，应实际调用工具，禁止用 Mermaid 画图：不要输出以 mermaid 标记的代码块，也不要输出 SVG、DOT、PlantUML 源码。'
   + '在本会话中，这些源码不会被渲染成图，用户只会看到源码；如果你正准备写 mermaid 代码块，请改调工具。这条禁令只针对用代码块画图，真正的代码照常写代码块。'
-  + '看到图后只能二选一：满意就调用 publish_chart（不传任何参数）由插件发布；不满意就重新调用 draw_chart 或 svg_figure 重画。不要调用 read_image 再看一遍，不要写路径或 Markdown 图片行，也不要只写文字把图丢掉。如果判断图错了、不适合当前段落，必须立即重画；只有重画后仍无法表达时才改用文字，不能直接放弃。'
+  + '看到图后只能二选一：满意就调用 publish_chart（不传任何参数）由插件发布；不满意就重新调用 draw_chart 或 svg_figure 重画。不要调用 read_image 再看一遍，不要写路径或 Markdown 图片行，也不要只写文字把图丢掉。图片永远以附件形式贴在工具调用的位置：想让图出现在某段之后，就在写完那段后调用 publish_chart；写「chart-….png」之类的本地文件名只会渲染成「图片无法预览」。如果判断图错了、不适合当前段落，必须立即重画；只有重画后仍无法表达时才改用文字，不能直接放弃。'
 
 export const CHART_GUIDE_TOOL_DESCRIPTION = '获取 draw_chart 的绘图指南：传 type 一次返回该图型的画面说明、何时使用、真实示例、所在家族的选型对照与字段契约（JSON Schema）；不传 type 返回图型选择表、全部图型清单与通用规则。'
   + 'draw_chart 前必须先用本工具取得所选 type 的说明，否则 draw_chart 会拒绝执行；同一会话同一图型取得过一次即可。'
@@ -244,7 +244,7 @@ const GUIDE_CORE = `## 绘图核心规则速查
 - 节点/标签使用当前回答语言；标题、单位、图例和条件说明按需补齐。
 - 图形承担表达工作，正文负责证据、推导和不确定性，不要用文字把同一内容重讲一遍。
 - 如果 draw_chart 能表达就优先用它；只有定性示意超出其能力时才用 svg_figure。
-- 调用成功后工具直接返图；看过之后只能二选一：publish_chart（无参数）发布，或重新 draw_chart 重画。不要写路径或 Markdown 图片行，也不要只写文字把图丢掉；失败时按错误修正参数或退化为文字/表格，不无限重试。`
+- 调用成功后工具直接返图；看过之后只能二选一：publish_chart（无参数）发布，或重新 draw_chart 重画。不要写路径或 Markdown 图片行，也不要只写文字把图丢掉；本地文件名在对话里无法解析，图片的位置由 publish_chart 的调用时机决定；失败时按错误修正参数或退化为文字/表格，不无限重试。`
 
 function chartCatalog(): string {
   const lines = CHART_TYPES.map((type) => {
@@ -413,10 +413,16 @@ const PUBLISHED_CHART_SCHEMA = {
   required: ['chart_id'],
 }
 
+/**
+ * Strip fields the model could turn into a Markdown image reference: the
+ * attachment name is the on-disk file name, and a Markdown line citing it
+ * renders as an unresolvable path ("图片无法预览") because the file lives
+ * outside the workspace. The image itself is delivered as an attachment block.
+ */
 function toolChartValue(value: any): any {
   return {
     chart_id: value.chart_id,
-    ...value.image === undefined ? {} : { image: value.image },
+    ...value.image === undefined ? {} : { image: { ...value.image, name: undefined } },
   }
 }
 
@@ -467,7 +473,7 @@ export function registerChartTool(ctx: any, worker = new ChartWorker(), drafts =
     output: {
       schema: PUBLISHED_CHART_SCHEMA,
       render: (_args: unknown, value: any) => [
-        { type: 'text', text: `待审图 ${value.chart_id} 已生成。请直接查看这张图：满意就调用 publish_chart（不传参数）发布；不满意就重新调用 draw_chart 重画。如果判断图错了或不适合当前段落，必须立即重画，不能只写文字结束。不要写图片路径或 Markdown 图片行。` },
+        { type: 'text', text: '待审图已生成。请直接查看这张图：满意就调用 publish_chart（不传参数）发布；不满意就重新调用 draw_chart 重画。如果判断图错了或不适合当前段落，必须立即重画，不能只写文字结束。发布后图片以附件形式贴在 publish_chart 的调用位置；不要写图片路径或 Markdown 图片行——本地文件名在对话里无法解析，用户只会看到「图片无法预览」。' },
         ...value.image === undefined ? [] : [{ type: 'image', attachment: value.image }],
       ],
     },
@@ -491,19 +497,26 @@ export function registerChartTool(ctx: any, worker = new ChartWorker(), drafts =
   })
   ctx.tools.register({
     name: 'publish_chart',
-    description: '发布刚刚由 draw_chart 或 svg_figure 生成、并且已经看过的图。只在确认图可用后调用，不需要任何参数；插件会把最后一张待审图作为图片贴出。不要传 chart_id、路径或 Markdown。',
+    description: '发布刚刚由 draw_chart 或 svg_figure 生成、并且已经看过的图。只在确认图可用后调用，不需要任何参数；插件会把最后一张待审图作为图片贴出。发布是一次性的：发布后待审图即清空，同一张图不能重复发布，再次调用会被拒绝并要求重画；需要新图就重新调用 draw_chart 或 svg_figure。不要传 chart_id、路径或 Markdown。',
     parameters: PUBLISH_CHART_SCHEMA,
     output: {
       schema: PUBLISHED_CHART_SCHEMA,
       render: (_args: unknown, value: any) => [
-        { type: 'text', text: `已发布图表 ${value.chart_id}。` },
+        { type: 'text', text: '已发布图表。图片已贴在本条消息的位置；正文中不要再用它的文件名或 Markdown 图片行引用它。' },
         ...value.image === undefined ? [] : [{ type: 'image', attachment: value.image }],
       ],
     },
     execute: async (_args: any, exec: any) => {
       const value = drafts.take(exec)
-      if (value === undefined) throw new Error('没有可发布的待审图；请先调用 draw_chart 或 svg_figure')
+      if (value === undefined) {
+        const published = lastPublishedChart(exec?.agent)
+        if (published !== undefined) {
+          throw new Error(`这张图已经发布过了（图表 ${published.chart_id}），图片已贴在当时 publish_chart 的位置，同一张图不会再次发布。要出新图，请重新调用 draw_chart 或 svg_figure 画一张不同的图，看过后再 publish_chart。`)
+        }
+        throw new Error('没有可发布的待审图；请先调用 draw_chart 或 svg_figure')
+      }
       if (value.image === undefined) throw new Error('这张图没有可用的图片附件；请重新生成')
+      recordPublished(exec?.agent, value)
       return value
     },
   })

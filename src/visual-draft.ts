@@ -63,3 +63,23 @@ export class VisualDraftStore {
     this.drafts.clear()
   }
 }
+
+/**
+ * Per-agent record of the last chart that already went through publish_chart.
+ * Publishing is one-shot: the draft is consumed, so a later publish call with
+ * an empty slot must say "this chart was already published, draw a new one"
+ * rather than the generic "no draft" hint that invites a blind retry.
+ */
+const publishedCharts = new WeakMap<object, VisualDraft>()
+
+/** The chart this agent last published, if any. */
+export function lastPublishedChart(agent: unknown): VisualDraft | undefined {
+  if (agent === null || typeof agent !== 'object') return undefined
+  return publishedCharts.get(agent)
+}
+
+/** Remember the chart an agent just published. */
+export function recordPublished(agent: unknown, draft: VisualDraft): void {
+  if (agent === null || typeof agent !== 'object') return
+  publishedCharts.set(agent, draft)
+}

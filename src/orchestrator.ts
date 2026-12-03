@@ -92,7 +92,7 @@ import { compactSearchQuery, recoverResearch } from './research.ts'
 
 type Log = (message: string, ...args: unknown[]) => void
 
-export const RUNTIME_BUILD = 'BreaSeek 2026-11-29 article/v3.29 unified-visual-pipeline'
+export const RUNTIME_BUILD = 'BreaSeek 2026-12-02 article/v3.30 unified-visual-pipeline'
 
 /** Ablation: a deliberately non-creative planner contract. */
 const FIXED_PLAN_PROMPT = `You are a task splitter. Split the user's request into 4 sequential parts and execute them in order.
