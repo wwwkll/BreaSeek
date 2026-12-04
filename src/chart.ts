@@ -420,10 +420,12 @@ const PUBLISHED_CHART_SCHEMA = {
  * outside the workspace. The image itself is delivered as an attachment block.
  */
 function toolChartValue(value: any): any {
-  return {
-    chart_id: value.chart_id,
-    ...value.image === undefined ? {} : { image: { ...value.image, name: undefined } },
-  }
+  if (value.image === undefined) return { chart_id: value.chart_id }
+  // `undefined` is not JSON: an own `name: undefined` key makes the whole tool
+  // result fail DSH's lossless-JSON snapshot (the tool then reports
+  // "value is not lossless JSON"). Drop the key instead of blanking it.
+  const { name: _ignoredName, ...image } = value.image
+  return { chart_id: value.chart_id, image }
 }
 
 /**
