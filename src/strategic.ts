@@ -42,6 +42,8 @@ export interface StrategicPlan {
   constraints: string[]
   /** Overall completion conditions. */
   completion: string[]
+  /** Planner-judged budget of forced closure chapters; runtime clamps to 1–4. */
+  forcedWorkBudget?: number
   /** Planning depth this trajectory assumes. */
   level: PlanningLevel
   /** Version of this strategic plan. */
@@ -225,15 +227,21 @@ export function asStrategicPlan(raw: unknown, version: number, level: PlanningLe
   if (phases.length === 0) return undefined
   return {
     updateFields: presentFields(record, { objective: ['objective'], deliverables: ['deliverables', 'required_deliverables'],
-      constraints: ['constraints', 'global_constraints'], completion: ['completion', 'completion_conditions'] }),
+      constraints: ['constraints', 'global_constraints'], completion: ['completion', 'completion_conditions'],
+      forcedWorkBudget: ['forced_work_budget', 'forcedWorkBudget'] }),
     objective: text(record.objective),
     deliverables: list(record.deliverables ?? record.required_deliverables),
     phases,
     constraints: list(record.constraints ?? record.global_constraints),
     completion: list(record.completion ?? record.completion_conditions),
+    forcedWorkBudget: asBudget(record.forced_work_budget ?? record.forcedWorkBudget),
     level,
     version,
   }
+}
+
+function asBudget(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 function presentFields(record: Record<string, unknown>, aliases: Record<string, string[]>): string[] {

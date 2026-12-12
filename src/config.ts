@@ -289,7 +289,7 @@ export function resolveConfig(raw: Partial<CogConfig> = {}): CogConfig {
     bootstrapTaskCap: 2,
     directEscalateMaxChars: 400,
     lengthGuardEnabled: true,
-    answerBudgetChars: 20000,
+    answerBudgetChars: 30000,
     pressureReferenceTasks: 8, pressureReferenceMs: 240000,
     pressureLengthWeight: 85, pressureTaskWeight: 10, pressureTimeWeight: 5,
     pressureL1Medium: 40, pressureL1High: 65,

@@ -22,6 +22,20 @@ export type TaskMode = 'DIRECT' | 'ASSISTED' | 'FULL'
 /** Planning depth. */
 export type TaskLevel = 'L0' | 'L1' | 'L2' | 'L3'
 
+/**
+ * How many chapters the runtime may force to close unmet finalization
+ * conditions before accepting a close with open conditions. M2 judges the
+ * number per task and declares it as strategic_plan.forced_work_budget; the
+ * runtime only clamps it to 1–4 and defaults to 2 when absent. Each forced
+ * chapter targets a distinct unmet condition, never repeated divergence. The
+ * HIGH-pressure convergence valve disables forcing entirely, whatever the
+ * declared budget says.
+ */
+export function forcedChapterCap(declared?: number): number {
+  if (typeof declared !== 'number' || !Number.isFinite(declared)) return 2
+  return Math.min(4, Math.max(1, Math.round(declared)))
+}
+
 /** One scored dimension: 0 (absent) to 3 (dominant). */
 export interface ComplexityDimension {
   name: 'objective_complexity' | 'information_demand' | 'reasoning_depth'
@@ -178,33 +192,30 @@ export function executionEditTask(goal: string): boolean {
   return !exploring
 }
 
-/** Question/opinion markers: a goal carrying these needs semantic judgement. */
-const QUESTION_OPINION = /怎么看|如何看待|如何评价|怎么评价|评价|评析|点评|看法|观点|见解|认为|为什么|为何|如何|怎样|怎么办|吗|呢|？|\?|what|why|how|which|should|opinion|think|view|evaluate|assess|consider/i
-
-/** At this length the previous turn's answer reads as orchestrated long-form
- * work, so a short follow-up message is judged against that context. */
-export const CONTINUATION_ANSWER_CHARS = 2000
-
 /**
- * Whether the local program is confident enough to answer DIRECT without asking
- * M2 to classify. Deliberately narrow: a clear editing task, or a trivial
- * greeting with no question/opinion intent. Everything else — including a
- * zero-score opinion question the keyword model cannot judge — goes to M2's fast
- * classification, with the local score kept only as a fallback.
+ * Whether the local program may answer DIRECT without asking M2 to classify.
+ * Only an explicit editing task is positively recognizable as a closed set;
+ * everything else — follow-ups, imperative requests, zero-score questions the
+ * keyword model cannot judge — goes to M2's fast classification, with the
+ * local score kept only as a fallback.
  * @param goal - the user's request text.
- * @param score - the Stage-A score (0–21).
- * @param prevAnswerChars - length of the answer the previous turn delivered.
  * @returns true when the turn may skip M2 classification and run DIRECT.
  */
-export function confidentDirect(goal: string, score: number, prevAnswerChars = 0): boolean {
-  if (executionEditTask(goal)) return true
-  // A short follow-up to a long orchestrated answer ("继续", "再看看") is a
-  // continuation instruction on substantial work, not a trivial turn: what it
-  // continues is part of the work. Only an explicit edit task stays
-  // confidently direct in that case.
-  if (prevAnswerChars >= CONTINUATION_ANSWER_CHARS) return false
-  const chars = goal.trim().length
-  return score === 0 && chars <= 12 && !QUESTION_OPINION.test(goal)
+export function confidentDirect(goal: string): boolean {
+  return executionEditTask(goal)
+}
+
+/**
+ * Closed set of phatic acts (acknowledgement, thanks, receipt). These still go
+ * to M2 for routing, but the bounded-opening constraint must not force a
+ * two-step framework answer onto a thank-you. Phatic acts are a closed speech
+ * class, so enumeration is safe here — unlike elaboration requests.
+ * @param goal - the user's request text.
+ * @returns true when the message is purely phatic.
+ */
+export function phaticMessage(goal: string): boolean {
+  const text = goal.toLowerCase().replace(/[\s!！.。~～，,\p{Extended_Pictographic}\p{Emoji_Modifier}\u200D\uFE0F]+/gu, '')
+  return /^(?:好的|好|嗯+|收到|明白|了解|知道了|谢谢|多谢|感谢|辛苦了|ok|okay|thanks|thankyou|thx)+$/.test(text)
 }
 
 /**
@@ -494,7 +505,7 @@ export function asComplexityOverride(raw: unknown): { mode?: TaskMode; level?: T
  * @param raw - the classifier's reply text.
  * @returns the classification, or undefined.
  */
-export function parseClassification(raw: string): { mode: TaskMode; level: TaskLevel; reason: string } | undefined {
+export function parseClassification(raw: string): { mode: TaskMode; level: TaskLevel; openEnded: boolean; reason: string } | undefined {
   let obj: any
   try {
     obj = JSON.parse(raw.trim())
@@ -515,6 +526,7 @@ export function parseClassification(raw: string): { mode: TaskMode; level: TaskL
   return {
     mode: coherent.mode ?? mode,
     level: coherent.level ?? (mode === 'DIRECT' ? 'L0' : mode === 'ASSISTED' ? 'L1' : 'L2'),
+    openEnded: obj.openEnded === true,
     reason: String(obj.reason ?? '').trim(),
   }
 }
@@ -544,6 +556,10 @@ export function renderComplexity(assessment: ComplexityAssessment): string {
  * @returns true when research is explicitly requested.
  */
 export function researchRequested(goal: string): boolean {
-  const text = goal.toLowerCase()
-  return /调研|研究一下|搜索|调查|查一下|查查|竞品|搜索一下|帮我查|去查|search|research|investigate|look up|compare .*practice/.test(text)
+  const externalLookup = /调研|研究一下|搜索|调查|(?<![检复审核])查一下|查查|竞品|帮我查|去查|\b(?:search|research|investigate|look up|compare .*practice)\b/
+  const explicitWeb = /(?:网上|上网|联网|全网|网页|互联网|公开资料)|\b(?:online|on the web|web search|internet search)\b/
+  const localSource = /(?:日志|附件|本地文件|(?:我的|这个|当前|本地)项目|(?:我的|这份|这段|当前|本地)代码)|\b(?:logs?|attachments?|local files?|(?:my|this|current|local) (?:project|repo|codebase))\b/
+  // Keep a separate external request in a mixed local-and-web task.
+  return goal.toLowerCase().split(/[。！？；;!?\n]+|(?:并且|并|再|然后)\s*(?=查|搜|调研|研究|调查|上网|联网)|\band\s+(?=(?:search|research|investigate|look up)\b)/).some(clause =>
+    externalLookup.test(clause) && (explicitWeb.test(clause) || !localSource.test(clause)))
 }

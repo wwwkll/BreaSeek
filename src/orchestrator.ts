@@ -79,7 +79,7 @@ import type { StrategicPhase, StrategicPlan } from './strategic.ts'
 import { emptySharedState, mergeSharedState, noteEditorial as noteEditorialFindings } from './sharedstate.ts'
 import type { SharedCognitiveState } from './sharedstate.ts'
 import { updateTaskQueue, validateTaskGraph, approvedAhead, blockedTasks, dependenciesSatisfied, nextAdmissible } from './queue.ts'
-import { classify, confidentDirect, CONTINUATION_ANSWER_CHARS, directEscalationSignal, parseClassification, remainingComplexity, researchRequested, stabilityAllows } from './complexity.ts'
+import { classify, confidentDirect, directEscalationSignal, forcedChapterCap, parseClassification, phaticMessage, remainingComplexity, researchRequested, stabilityAllows } from './complexity.ts'
 import type { ComplexityAssessment, RemainingInput } from './complexity.ts'
 import { asDirection, transitionAllowed } from './direction.ts'
 import type { CognitiveDirection } from './direction.ts'
@@ -92,7 +92,7 @@ import { compactSearchQuery, recoverResearch } from './research.ts'
 
 type Log = (message: string, ...args: unknown[]) => void
 
-export const RUNTIME_BUILD = 'BreaSeek 2026-12-02 article/v3.30 unified-visual-pipeline'
+export const RUNTIME_BUILD = 'BreaSeek 2026-12-03 article/v3.31 bounded-opening-recovery'
 
 /** Ablation: a deliberately non-creative planner contract. */
 const FIXED_PLAN_PROMPT = `You are a task splitter. Split the user's request into 4 sequential parts and execute them in order.
@@ -321,6 +321,8 @@ interface TurnState {
   initialMode?: string
   /** A fast M2 classification is in flight; the activation mode is provisional. */
   classifyPending: boolean
+  /** The classifier judged this an open opinion/evaluation question needing real alternatives. */
+  openEnded: boolean
   /** The bounded opening requirement was delivered, so the turn must be continued. */
   boundedOpening: boolean
   /** A classified-DIRECT turn already got its one release continuation. */
@@ -897,7 +899,8 @@ export class Orchestrator {
       }
       this.startTurn(state, payload, claimed, !this.config.alwaysOn)
       const created = state.turn
-      if (created !== null && created.chapters.length === 0 && (plansAtAll(created.activation.mode) || created.classifyPending)) {
+      if (created !== null && created.chapters.length === 0 && !phaticMessage(claimed)
+        && (plansAtAll(created.activation.mode) || created.classifyPending)) {
         // Hard opening requirement, delivered as the step's own last message.
         // A classification-pending turn opens bounded too: M2 may upgrade it, and
         // an unbounded opening would let M1 answer the whole question first.
@@ -953,6 +956,7 @@ export class Orchestrator {
       originalGoal: resolved,
       initialMode: activation.mode,
       classifyPending: false,
+      openEnded: false,
       boundedOpening: false,
       directReleased: false,
       goalVersion: 1,
@@ -1052,15 +1056,14 @@ export class Orchestrator {
     })
     this.watchAbort(state, turn)
     this.log('turn %d started (%d chars of goal, %s)', turn.turn, turn.goal.length, activation.reason)
-    // The local program score is a prior, not the verdict. Unless the program is
-    // confident this is a plain editing/trivial turn, M2 fast-classifies the
-    // level first; the provisional mode only stands if that call fails. M1 opens
-    // concurrently and the first boundary waits for the classification to land.
+    // The local program score is a prior, not the verdict. Only an explicit
+    // editing task is positively recognizable, so it alone skips M2; every
+    // other turn — follow-ups and imperative requests included — is classified
+    // by M2, with the provisional mode standing only if that call fails. M1
+    // opens concurrently and the first boundary waits for the classification.
     // A configured pin (score < 0) is an explicit override and is never classified.
-    // A short follow-up to a long orchestrated answer must not be waved
-    // through as trivial: the previous turn's scale is part of the request.
     const shouldClassify = this.config.fastClassify && activation.score >= 0
-      && !confidentDirect(resolved, activation.score, state.lastTurn?.answerChars ?? 0)
+      && !confidentDirect(resolved)
     if (shouldClassify) {
       turn.classifyPending = true
       this.tracer.record(this.sid(state.agent), 'cog/classify-start', {
@@ -1395,7 +1398,7 @@ export class Orchestrator {
       if (turn.boundedOpening && !turn.directReleased) {
         turn.directReleased = true
         turn.metrics.steers += 1
-        agent.steer(internalControl(0, 1, undefined, '直答收尾'))
+        agent.steer(internalControl(0, 1, 'The opening-only limit has ended. Give the direct answer now, using only the detail the user needs.', '直答收尾'))
         this.tracer.record(this.sid(agent), 'cog/classify-release', { turn: turn.turn, mode: turn.activation.mode })
         return
       }
@@ -1544,6 +1547,22 @@ export class Orchestrator {
       }
     }
     if (turn.goalVersion !== boundaryGoalVersion) return this.onTurnStopping(payload)
+    // The planner may have declined to plan, failed, or exhausted its own
+    // allowance. A single M1 continuation still fits the chapter budget.
+    const openingContinuation = this.needsOpeningContinuation(turn)
+      ? this.blockerChapter(turn, 'opening_continuation') : undefined
+    if (openingContinuation !== undefined) {
+      openingContinuation.presentationMode = 'continue'
+      turn.planVersion += 1
+      turn.chapters.push(openingContinuation)
+      turn.metrics.fallbacks += 1
+      turn.finalRequested = false
+      turn.finalAuthority = undefined
+      turn.gate = 'OPEN'
+      turn.decisionSeq += 1
+      this.tracer.record(this.sid(agent), 'cog/recovery', { turn: turn.turn,
+        reason: 'bounded opening still needs an answer', installed: true, planVersion: turn.planVersion })
+    }
     // Only the runtime's own verdict counts: `applyDecision` may already have
     // refused a premature FINAL and replaced it with the part that closes the
     // arc gap, in which case the turn must keep going.
@@ -1585,22 +1604,10 @@ export class Orchestrator {
       if (this.config.editorialPass && !hasFindings(turn.editorialFindings)) {
         this.tracer.record(this.sid(agent), 'cog/editorial-skipped', { turn: turn.turn, reason: 'no findings to repair' })
       }
-      // Convergence: closing is allowed only when the five conditions hold.
+      // The gate already refused or allowed this FINAL inside applyDecision;
+      // here the runtime only records the verdict that labels the close.
       const verdict = this.finalization(turn, decision?.final === true)
       turn.finalization = verdict
-      if (!budgetExhausted && !turn.evidenceNotice && this.config.convergenceGate && !verdict.ready && turn.forcedArc < 2 && turn.metrics.chaptersCompleted > 0) {
-        const forced = this.blockerChapter(turn, verdict)
-        if (forced !== undefined) {
-          turn.forcedArc += 1
-          turn.planVersion += 1
-          turn.chapters.splice(turn.completedCount, 0, forced)
-          turn.finalRequested = false
-          turn.gate = 'OPEN'
-          turn.decisionSeq += 1
-          this.log('final answer blocked by the convergence gate (%s); admitting %s', verdict.blockers.join(','), forced.id)
-          // Fall through to normal admission so the task is actually steered.
-        }
-      }
       if (turn.finalRequested) {
         countConvergence(turn.effectiveness, verdict.ready)
         this.finishTurn(state, verdict.ready ? 'final' : 'final-with-open-conditions')
@@ -1618,11 +1625,11 @@ export class Orchestrator {
         next = nextAdmissible(turn.chapters)
       }
     }
-    if (next === undefined && turn.chapters.length > 0 && turn.metrics.fallbacks < 2) {
+    if (next === undefined && turn.chapters.length > 0 && turn.metrics.fallbacks < 2
+      && !turn.chapters.some(task => task.status === 'COMPLETED' && task.completion === undefined)) {
       // The plan exists but nothing in it may run (all locked after a goal
-      // change, or a planner that timed out). Closing the turn here would be a
-      // silent truncation, so install one bounded recovery part first; a second
-      // failure does close, with the reason recorded.
+      // change, or a planner that timed out). Recover only a known gap. If an
+      // existing part still needs assessment, let the boundary below assess it.
       const installed = this.installFallbackPlan(turn)
       this.tracer.record(this.sid(agent), 'cog/recovery', {
         turn: turn.turn,
@@ -1716,7 +1723,11 @@ export class Orchestrator {
         }
       }
     }
-    if ((turn.takeover || turn.completedCount > 0 || turn.observer.answer.length > 120) && turn.observer.answer.length > (turn.plannerObservedChars ?? 0) && turn.planRounds > 0) {
+    // The local opening continuation asks M1 to use its own latest output.
+    // Planner-authored tasks still require a fresh observation.
+    if (next.chapter !== openingContinuation
+      && (turn.takeover || turn.completedCount > 0 || turn.observer.answer.length > 120)
+      && turn.observer.answer.length > (turn.plannerObservedChars ?? 0) && turn.planRounds > 0) {
       this.tracer.record(this.sid(agent), 'cog/admission-stale', { turn: turn.turn, taskId: next?.chapter.id,
         observedChars: turn.plannerObservedChars ?? 0, deliveredChars: turn.observer.answer.length })
       this.finishTurn(state, 'partial:planner-stale'); return
@@ -2323,39 +2334,43 @@ export class Orchestrator {
     const target = this.nextUnmetObjective(turn)
     if (target === undefined) return false
     turn.planVersion += 1
-    const recovery = {
+    const recovery: Chapter = {
       id: this.uniqueTaskId(turn, 'F1'),
-      title: target.slice(0, 50),
-      objective: `Address only this remaining required objective: ${target}`,
+      title: target.text.slice(0, 50),
+      objective: `Address only this remaining required objective: ${target.text}`,
       strategy: 'CONVERGE',
       status: 'COMMITTED',
       origin: turn.planVersion,
       direction: 'CONVERGE',
       exclusions: ['do not repeat completed sections', 'no full-answer regeneration'],
-      expectedOutput: target,
-    } as Chapter
+      expectedOutput: target.text,
+      phase: target.phase,
+      covers: [target.id],
+    }
     turn.chapters.splice(turn.completedCount, 0, recovery)
     this.linkEvidenceDependencies(turn)
     turn.metrics.fallbacks += 1
-    this.log('gate: installed targeted recovery for objective: %s', target)
+    this.log('gate: installed targeted recovery for objective: %s', target.text)
     return true
   }
 
   /**
    * The next required objective with no satisfied task behind it.
    * @param turn - the turn.
-   * @returns the objective text, or undefined when everything is covered.
+   * @returns the objective id, readable text and owning phase, if any.
    */
-  private nextUnmetObjective(turn: TurnState): string | undefined {
+  private nextUnmetObjective(turn: TurnState): { id: string; text: string; phase?: string } | undefined {
     const done = new Set(turn.completedObjectives)
     const required = turn.requiredObjectives.length > 0
       ? turn.requiredObjectives
       : (turn.strategicPlan?.completion ?? turn.globalPlan?.convergenceConditions ?? [])
-    // A strategic phase is not abandoned just because the tactical queue emptied.
-    const phaseOutcomes = (turn.strategicPlan?.phases ?? [])
-      .filter(phase => !['DONE', 'SKIPPED'].includes(phase.status))
-      .flatMap(phase => phase.outcomes ?? [])
-    return [...required, ...phaseOutcomes].find(objective => !done.has(objective))
+    const id = required.find(objective => !done.has(objective))
+    if (id === undefined) return undefined
+    for (const phase of turn.strategicPlan?.phases ?? []) {
+      const text = phase.outcomes.find(outcome => canonicalOutcomeId(phase.id, outcome) === id)
+      if (text !== undefined) return { id, text, phase: phase.id }
+    }
+    return { id, text: id }
   }
 
   private uniqueTaskId(turn: TurnState, stem: string): string {
@@ -2465,7 +2480,6 @@ export class Orchestrator {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (turn.planRounds >= this.config.maxPlanRounds) return
       if (turn.terminal || state.turn !== turn) return
-      const version = turn.planVersion
       // Pressure is part of M2's request, not a post-hoc diagnostic. Refresh it
       // (and the program baseline when M2 has not spoken) before building the
       // transcript, so every asynchronous checkpoint carries current pressure.
@@ -2478,6 +2492,7 @@ export class Orchestrator {
       const indexText = historyIndex(state.cognitiveHistory ?? [], 0, Math.max(500, Math.floor(this.config.m2ContextTokenBudget * 0.15)))
       const historyText = turn.historyContext ?? indexText
       const pressureText = '\n### Runtime current pressure (sole current authority; all older blocks are historical)\n' + turn.pressure.instruction + '\nInitial complexity: ' + turn.initialComplexity.level + '; remaining: ' + turn.remaining.level + '; score: ' + turn.pressure.score + '; ' + turn.pressure.signals.join('; ')
+      const version = turn.planVersion
       let messages = this.buildTranscript(state, turn, attempt === 0 ? trigger : `${trigger}:repair`, { historyText, pressureText })
       // Repair retains the authoritative queue and unusable draft. The global
       // output allowance is unchanged; neither attempt has a plugin cap.
@@ -2693,18 +2708,26 @@ export class Orchestrator {
       const parsed = answered.finish === 'max-tokens'
         ? { ok: false, reason: 'the reply was cut off by the output token cap' }
         : parseDecision(answered.text, version)
-      // A plan patch must state which plan version it reasoned about; without
-      // that, a slow reply could silently overwrite chapters the runtime
-      // inserted while the planner was thinking. The first plan (v0) has no
-      // existing work to overwrite and is exempt.
-      const missingVersion = parsed.ok && version > 0 && parsed.decision.basedOn === undefined
+      const patchesPlan = parsed.ok
         && ((parsed.decision.chapters?.length ?? 0) > 0
           || (parsed.decision.operations?.length ?? 0) > 0
           || parsed.decision.strategicPlan !== undefined)
-      const rejectionReason = parsed.ok
-        ? 'missing base_plan_version: echo the Plan v number shown in the checkpoint when sending tasks, operations or strategic_plan'
-        : parsed.reason
-      if (parsed.ok && !missingVersion) {
+      let rejectionReason = parsed.ok ? undefined : parsed.reason
+      if (parsed.ok && patchesPlan) {
+        // The request already binds the reply to its plan snapshot. An omitted
+        // echo is safe only while that snapshot is still current.
+        const basedOn = parsed.decision.basedOn ?? version
+        if (basedOn !== version || version !== turn.planVersion) {
+          rejectionReason = `Plan update version mismatch: reply based on v${basedOn}, request showed v${version}, current plan is v${turn.planVersion}. Use the latest checkpoint.`
+          turn.metrics.staleRejections += 1
+          this.tracer.record(this.sid(state.agent), 'cog/stale-decision', {
+            turn: turn.turn, plannerCallId, trigger, reason: rejectionReason,
+          })
+        } else {
+          parsed.decision.basedOn = basedOn
+        }
+      }
+      if (parsed.ok && rejectionReason === undefined) {
         if (parsed.decision.historyRequests?.length || parsed.decision.historyOffset !== undefined || parsed.decision.historyDetailOffset !== undefined) {
           const requested = parsed.decision.historyRequests ?? []
           const fresh = requested.filter(id => !(turn.retrievedHistory ?? []).includes(id))
@@ -2765,6 +2788,7 @@ export class Orchestrator {
           turn: turn.turn,
           plannerCallId,
           validation: 'ok',
+          basedOn: parsed.decision.basedOn,
           decisionKind: parsed.decision.kind,
           final: parsed.decision.final,
           gate: parsed.decision.gate,
@@ -2792,8 +2816,8 @@ export class Orchestrator {
         raw: raw ?? null,
       })
       turn.metrics.decisions.push('INVALID')
+      turn.repair = { reason: rejectionReason ?? 'Invalid planner reply', raw: answered.text }
       if (attempt === 0) {
-        turn.repair = { reason: rejectionReason, raw: answered.text }
         // One bounded repair attempt keeps a chatty planner from costing the
         // turn its plan: the model is told exactly what went wrong.
         turn.transcript = [...turn.transcript, deepFreeze({
@@ -3318,14 +3342,46 @@ export class Orchestrator {
       // five-condition finalization gate. Running both makes the gate
       // unreachable — the arc fires first on almost every turn. So the arc is
       // the fallback for when the gate is disabled, and the gate takes over
-      // when it is on.
+      // when it is on. Refusal happens here, before acceptance: an accepted
+      // M2 FINAL is terminal and the boundary path must not add work to it.
+      const budgetExhausted = turn.planRounds >= this.config.maxPlanRounds || turn.completedCount >= this.config.maxChapters
+      if (this.needsOpeningContinuation(turn) && !this.ensureEvidence(turn, sid)) {
+        this.tracer.record(sid, 'cog/final-rejected', { turn: turn.turn, trigger,
+          reason: 'bounded opening still needs an answer' })
+        return
+      }
+      if (this.config.convergenceGate) {
+        const verdict = this.finalization(turn, true)
+        turn.finalization = verdict
+        if (!verdict.ready && !budgetExhausted && !turn.forcedConvergence && !turn.evidenceNotice
+          && turn.forcedArc < forcedChapterCap(turn.strategicPlan?.forcedWorkBudget)
+          && turn.metrics.chaptersCompleted > 0 && turn.completedCount < this.config.maxChapters - 1) {
+          const forced = this.blockerChapter(turn, verdict.blockers[0])
+          if (forced !== undefined) {
+            turn.forcedArc += 1
+            turn.finalizationAsked = false
+            turn.planVersion += 1
+            turn.chapters.splice(turn.completedCount, 0, forced)
+            turn.finalRequested = false
+            turn.gate = 'OPEN'
+            turn.decisionSeq += 1
+            this.tracer.record(sid, 'cog/final-rejected', {
+              turn: turn.turn, trigger, reason: 'unmet convergence conditions',
+              conditions: verdict.conditions.filter(condition => !condition.ok), forcedTaskId: forced.id,
+            })
+            this.log('final answer blocked by the convergence gate (%s); admitting %s', verdict.blockers.join(','), forced.id)
+            return
+          }
+        }
+      }
       const gaps = this.config.convergenceGate ? [] : arcGaps(turn.cognition)
-      if (gaps.length > 0 && turn.forcedArc < 2 && turn.completedCount < this.config.maxChapters - 1) {
+      if (gaps.length > 0 && !turn.forcedConvergence && turn.forcedArc < forcedChapterCap(turn.strategicPlan?.forcedWorkBudget) && turn.completedCount < this.config.maxChapters - 1) {
         const forced = this.forcedArcChapter(turn, gaps)
         turn.planVersion += 1
         turn.chapters.splice(turn.activeIndex === undefined ? turn.completedCount : turn.activeIndex + 1, 0, forced)
         turn.metrics.fallbacks += 1
         turn.forcedArc += 1
+        turn.finalizationAsked = false
         turn.finalRequested = false
         turn.gate = 'OPEN'
         turn.decisionSeq += 1
@@ -3587,11 +3643,11 @@ export class Orchestrator {
       const contextText = goalBlock(turn.goal, turn.goalVersion)
         + (indexText !== '' ? '\n\n### Cognitive history index (prior turns, summary only)\n' + indexText : '')
       const context = this.fitText(contextText, Math.floor(budget * 0.5))
-      // A short message right after a long orchestrated answer ("继续") means
-      // nothing on its own; tell the classifier what it continues.
-      const prevAnswer = state.history[state.history.length - 1]?.answer ?? ''
-      const continuation = prevAnswer.length >= CONTINUATION_ANSWER_CHARS
-        ? `The previous turn just delivered a long orchestrated answer (its user goal: "${(state.history[state.history.length - 1]?.goal ?? '').slice(0, 80)}"). This message is likely a follow-up instruction on that answer; judge the work it actually needs, not its length alone.`
+      // A short message ("继续", "详细说说") means nothing on its own; whenever a
+      // previous answer exists, tell the classifier what this one may continue.
+      const prev = state.history[state.history.length - 1]
+      const continuation = prev !== undefined && (prev.answer ?? '') !== ''
+        ? `The previous turn's user goal was: "${(prev.goal ?? '').slice(0, 80)}". If this message continues or elaborates that work, judge the work it actually needs, not its length alone.`
         : undefined
       this.tracer.record(this.sid(state.agent), 'cog/classify-context', {
         turn: turn.turn,
@@ -3636,6 +3692,7 @@ export class Orchestrator {
     const before = turn.activation.mode
     turn.activation.mode = decided.mode
     turn.activation.level = decided.level
+    turn.openEnded = outcome?.openEnded === true
     turn.planningLevel = levelForMode(decided.mode)
     turn.activation.reason = `${turn.activation.reason}; M2 classify → ${decided.mode} (${decided.reason})`
     turn.classifyPending = false
@@ -3648,6 +3705,7 @@ export class Orchestrator {
       provisional,
       mode: decided.mode,
       level: decided.level,
+      openEnded: turn.openEnded,
       reason: decided.reason,
       fallback: outcome === undefined,
       failure,
@@ -3984,7 +4042,7 @@ export class Orchestrator {
         this.tracer.record(sid, 'cog/phase-coverage-declared', { turn: turn.turn, task: completed.id, phase: phase.id, covers: completed.covers })
       }
     }
-    this.settlePhaseAfterCompletion(turn, sid, completed)
+    this.settlePhaseAfterCompletion(turn, sid, completed.phase)
     this.refreshObjectives(turn, sid)
     this.tracer.record(sid, 'cog/segment-assessment', { turn: turn.turn, plannerCallId: turn.plannerCallId,
       taskId: completed.id, status: accepted.status, missing: accepted.missing, note: accepted.note,
@@ -4074,13 +4132,19 @@ export class Orchestrator {
   } {
     const phase = turn.strategicPlan?.phases.find(item => item.id === phaseId)
     if (phase === undefined) return { outcomes: [], uncovered: [] }
-    const satisfied = turn.chapters.filter(chapter => chapter.phase === phaseId
-      && chapter.status === 'COMPLETED' && chapter.completion?.status === 'satisfied')
+    const satisfied = turn.chapters.filter(chapter => chapter.status === 'COMPLETED' && chapter.completion?.status === 'satisfied')
     const outcomes = phase.outcomes.map(text => {
       const id = canonicalOutcomeId(phaseId, text)
-      const coveredBy = satisfied.find(chapter => (chapter.covers ?? []).some(value =>
-        resolveOutcomeId(phaseId, value, phase.outcomes) === id)
-        || chapter.expectedOutput === text)?.id ?? null
+      const coveredBy = satisfied.find(chapter => {
+        if (chapter.phase === phaseId) {
+          return chapter.expectedOutput === text || (chapter.covers ?? []).some(value =>
+            resolveOutcomeId(phaseId, value, phase.outcomes) === id)
+        }
+        // A different phase's output counts only when the assessment actually
+        // names this outcome. A planned scope or an unscoped label is not enough.
+        return chapter.completion?.satisfiedObjectives?.some(value => value === text
+          || (value.startsWith(`${phaseId}:`) && resolveOutcomeId(phaseId, value, phase.outcomes) === id)) === true
+      })?.id ?? null
       return { id, text, coveredBy }
     })
     return { outcomes, uncovered: outcomes.filter(item => item.coveredBy === null).map(item => item.text) }
@@ -4099,27 +4163,27 @@ export class Orchestrator {
     turn.requiredObjectives = ledger.required
     turn.completedObjectives = ledger.completed
     if (sid !== undefined) for (const phase of turn.strategicPlan?.phases ?? []) {
-      if (phase.status === 'SKIPPED' || phase.status === 'DONE') continue
-      if (turn.chapters.some(task => task.phase === phase.id && task.status === 'COMPLETED' && task.completion?.status === 'satisfied')
-        && this.phaseCoverage(turn, phase.id).uncovered.length === 0) this.settlePhaseAfterCompletion(turn, sid, { phase: phase.id } as Chapter)
+      if (phase.status === 'SKIPPED' || phase.outcomes.length === 0) continue
+      const allOutcomesCovered = this.phaseCoverage(turn, phase.id).uncovered.length === 0
+      if (allOutcomesCovered !== (phase.status === 'DONE')) this.settlePhaseAfterCompletion(turn, sid, phase.id)
     }
     if (sid !== undefined) this.tracer.record(sid, 'cog/objectives', { turn: turn.turn,
       required: turn.requiredObjectives, completed: turn.completedObjectives })
   }
 
-  private settlePhaseAfterCompletion(turn: TurnState, sid: string, completed?: Chapter): void {
+  private settlePhaseAfterCompletion(turn: TurnState, sid: string, completedPhase?: string): void {
     const plan = turn.strategicPlan
     if (plan === undefined) return
-    const phaseId = completed?.phase ?? turn.chapters[turn.completedCount - 1]?.phase ?? turn.phase
+    const phaseId = completedPhase ?? turn.chapters[turn.completedCount - 1]?.phase ?? turn.phase
     if (phaseId === undefined) return
     const phaseTasks = turn.chapters.filter(chapter => chapter.phase === phaseId)
-    const satisfied = phaseTasks.length > 0
+    const coverage = this.phaseCoverage(turn, phaseId)
+    const satisfied = (phaseTasks.length > 0 || coverage.outcomes.length > 0)
       && phaseTasks.every(chapter => (chapter.status === 'COMPLETED' && chapter.completion?.status === 'satisfied')
         || (chapter.status === 'CANCELLED' && chapter.completion?.status === 'optional' && chapter.completion.note.trim() !== ''))
     // Task count is not outcome coverage. A narrow supplement that closes one
     // checklist item must not mark a phase done whose outcomes also require a
     // route and a risk assessment.
-    const coverage = this.phaseCoverage(turn, phaseId)
     const allDone = satisfied && coverage.uncovered.length === 0
     if (!satisfied || coverage.uncovered.length > 0) {
       this.tracer.record(sid, 'cog/phase-coverage', {
@@ -4261,13 +4325,21 @@ export class Orchestrator {
    * @returns the verdict.
    */
   private finalization(turn: TurnState, answeredPlan: boolean): FinalizationVerdict {
+    const phases = turn.strategicPlan?.phases.filter(phase => phase.status !== 'SKIPPED') ?? []
+    // A settled explanation can refine the opening classifier's estimate.
+    // Requests to compare or choose still require alternatives.
+    const explained = answeredPlan && phases.length > 0
+      && phases.every(phase => phase.direction === 'EXTRACT' && phase.status === 'DONE' && phase.outcomes.length > 0)
+    const requestedComparison = /对比|比较|选型|备选|候选方案|怎么选|哪(?:一)?[种个项](?:更|最|适合)|\b(?:compare|comparison|alternatives?|choose)\b/i.test(turn.goal)
     const verdict = evaluateFinalization({
       globalPlan: turn.globalPlan,
       cognition: turn.cognition,
       trajectory: turn.trajectory,
       completedChapters: turn.metrics.chaptersCompleted,
       answeredPlan,
-      needsAlternatives: /对比|比较|选型|备选|方案|架构|compar|alternativ|choose|design/i.test(turn.goal),
+      needsAlternatives: requestedComparison || (turn.openEnded && !explained),
+      assessedDivergence: turn.strategicPlan?.phases.some(phase => phase.direction === 'DIVERGE' && phase.status === 'DONE'
+        && phase.outcomes.length > 0) ?? false,
     })
     const missing = this.unmetRequirements(turn)
     const pendingRequired = turn.chapters.filter(task => ['COMMITTED', 'TENTATIVE', 'LOCKED', 'RUNNING'].includes(task.status)
@@ -4294,20 +4366,32 @@ export class Orchestrator {
     return { ...verdict, blockers, ready: blockers.length === 0 }
   }
 
+  private isBoundedOpening(turn: TurnState): boolean {
+    return turn.boundedOpening && !turn.directReleased
+      && turn.metrics.chaptersCompleted === 0 && turn.activeIndex === undefined
+  }
+
+  private needsOpeningContinuation(turn: TurnState): boolean {
+    return this.isBoundedOpening(turn) && turn.chapters.length === 0
+      && turn.completedCount < this.config.maxChapters && !turn.historyPending
+      && !turn.forcedConvergence && !turn.evidenceNotice
+  }
+
   /**
    * Build one part that targets the first unmet finalization condition.
    * @param turn - the turn being closed.
-   * @param verdict - the convergence verdict.
+   * @param blocker - the first unmet convergence condition.
    * @returns the chapter, or undefined when no condition maps to a chapter.
    */
-  private blockerChapter(turn: TurnState, verdict: FinalizationVerdict): Chapter | undefined {
-    const blocker = verdict.blockers[0]
+  private blockerChapter(turn: TurnState, blocker: string | undefined): Chapter | undefined {
     if (blocker === undefined) return undefined
+    const target = blocker === 'goal_coverage' ? this.nextUnmetObjective(turn) : undefined
+    if (blocker === 'goal_coverage' && target === undefined) return undefined
     const plan: Record<string, { strategy: Chapter['strategy']; title: string; objective: string }> = {
-      goal_coverage: {
-        strategy: 'SUMMARIZE',
-        title: 'Cover the remaining planned dimensions',
-        objective: `The plan named dimensions the answer has not covered yet. Cover them: ${(turn.globalPlan?.requiredDimensions ?? []).join(' | ') || 'the remaining parts of the goal'}.`,
+      opening_continuation: {
+        strategy: 'ANALYZE',
+        title: 'Continue past the bounded opening',
+        objective: 'Continue from the response already visible. Address what the user still needs with concrete material. Preserve any findings or conclusions already given. If the response already answers the request, do not add redundant material.',
       },
       information_sufficiency: {
         strategy: 'RESEARCH',
@@ -4317,7 +4401,7 @@ export class Orchestrator {
       alternative_coverage: {
         strategy: 'EXPLORE',
         title: 'Open the missing alternative',
-        objective: 'Open at least two genuinely different candidate directions and state the conditions under which each wins.',
+        objective: 'Open at least two genuinely different candidate directions that the answer has not covered yet — concrete cases, counterexamples or mechanisms, not restatements of existing points — and state the conditions under which each wins.',
       },
       critical_verification: {
         strategy: 'CHALLENGE',
@@ -4330,7 +4414,11 @@ export class Orchestrator {
         objective: `The declared deliverable is not yet produced: ${turn.globalPlan?.deliverable ?? 'the promised deliverable'}. Produce it, or state plainly what is missing.`,
       },
     }
-    const spec = plan[blocker]
+    const spec = target === undefined ? plan[blocker] : {
+      strategy: 'CONVERGE' as const,
+      title: 'Complete one remaining objective',
+      objective: `Address only this remaining required objective: ${target.text}`,
+    }
     if (spec === undefined) return undefined
     return {
       id: this.uniqueTaskId(turn, `K${turn.completedCount + 1}`),
@@ -4339,6 +4427,7 @@ export class Orchestrator {
       strategy: spec.strategy,
       status: 'COMMITTED',
       origin: turn.planVersion + 1,
+      ...(target === undefined ? {} : { phase: target.phase, covers: [target.id], expectedOutput: target.text }),
     }
   }
 
@@ -4392,13 +4481,19 @@ export class Orchestrator {
     const plannerTools = [...new Map([...relevantTools, ...turn.tools.filter(tool => isResearchTool(tool.name)).slice(-6),
       ...turn.tools.filter(tool => !isResearchTool(tool.name)).slice(-1)]
       .map(tool => [tool.ref, tool])).values()]
+    const openingOnly = this.isBoundedOpening(turn)
+    const outputPrefix = openingOnly && turn.observer.answer
+      ? 'M1 was instructed to write only a bounded opening. M1 will wait for an approved task before continuing. Inspect what the text already covers, preserve any findings it contains, and commission the work still needed to answer the request.\n'
+      : (trigger.startsWith('initial') || (turn.takeover && turn.completedCount === 0)) && turn.observer.answer
+        ? 'The answer below was delivered while you planned. Do not restart it. For every task you keep, name the delivered section it extends and the genuinely new judgment it adds; cancel with a reason every task the delivered answer already covers. If nothing genuine is missing, FINAL.\n'
+        : ''
     const sections = checkpointSections({
           trigger,
           planVersion: turn.planVersion,
           chapters: turn.chapters,
           activeIndex: turn.activeIndex,
           completed: turn.metrics.chaptersCompleted,
-          newOutput: trigger.startsWith('initial') && turn.observer.answer ? 'Already delivered below; do not restart the answer.\n' + newOutput : newOutput,
+          newOutput: outputPrefix + newOutput,
           answerSoFar: this.config.isolateContext ? turn.observer.answer : `FULL TRANSCRIPT:\n${turn.transcript.map(m => JSON.stringify(m.content)).join('\n')}`,
           elapsedMs: Date.now() - turn.metrics.startedAt,
           planningRound: turn.planRounds,
@@ -4434,7 +4529,7 @@ export class Orchestrator {
     // Everything below is NEW data. Previously sent messages are never rewritten.
     sections.control = this.fitText(goalBlock(turn.goal, turn.goalVersion), Math.floor(budget * 0.2)) + '\n' + sections.control + (context?.pressureText ?? '')
     if (turn.repair !== undefined || turn.planningFeedback !== undefined) {
-      const instruction = `Runtime validation feedback: ${turn.planningFeedback ?? turn.repair?.reason}. The current queue and strategic objectives remain authoritative. Fix only the rejected delta; do not discard approved tasks or treat a failed protocol response as completed work.`
+      const instruction = `Runtime validation feedback: ${turn.repair?.reason ?? turn.planningFeedback}. The current queue and strategic objectives remain authoritative. Fix only the rejected delta; do not discard approved tasks or treat a failed protocol response as completed work.`
       const draft = turn.repair === undefined ? '' : `\nPrevious unusable draft (data, not an applied plan; may be excerpted):\n${this.fitText(turn.repair.raw, Math.floor(budget * 0.2))}`
       sections.feedback = '### Runtime validation feedback\n' + this.fitText(instruction + draft, Math.floor(budget * 0.3))
     }

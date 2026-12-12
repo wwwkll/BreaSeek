@@ -31,6 +31,55 @@ export interface FinalizationVerdict {
 }
 
 /**
+ * Character bigrams of a phrase, ignoring punctuation and spaces.
+ * @param text - the phrase.
+ * @returns its bigram set (empty when shorter than two characters).
+ */
+function bigrams(text: string): Set<string> {
+  const normalized = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+  const set = new Set<string>()
+  if (normalized === '') return set
+  // A one-character name has no bigram; keep the character itself so short
+  // labels still compare instead of silently vanishing from the count.
+  if (normalized.length < 2) {
+    set.add(normalized)
+    return set
+  }
+  for (let index = 0; index + 2 <= normalized.length; index += 1) set.add(normalized.slice(index, index + 2))
+  return set
+}
+
+/**
+ * Count how many recorded directions are genuinely different.
+ *
+ * Two names whose bigram overlap reaches the threshold count as one, so a
+ * planner cannot satisfy "at least two directions" by restating one of them.
+ * @param directions - the recorded candidate directions.
+ * @param threshold - 0–1 overlap above which two names are the same direction.
+ * @returns the number of distinct directions.
+ */
+export function distinctDirectionCount(
+  directions: readonly { name: string }[],
+  threshold = 0.75,
+): number {
+  const kept: Set<string>[] = []
+  for (const direction of directions) {
+    const grams = bigrams(direction.name)
+    if (grams.size === 0) continue
+    const duplicate = kept.some(other => {
+      let shared = 0
+      for (const gram of grams) if (other.has(gram)) shared += 1
+      // Direction names are short labels, so containment means "same direction":
+      // "成本结构分析" adds words to "成本结构" without opening a new line. The
+      // smaller set is therefore the right denominator here.
+      return shared / Math.min(grams.size, other.size) >= threshold
+    })
+    if (!duplicate) kept.push(grams)
+  }
+  return kept.length
+}
+
+/**
  * Evaluate the five finalization conditions.
  * @param input - global plan, cognitive ledger, trajectory and progress.
  * @returns the verdict with per-condition detail.
@@ -42,6 +91,7 @@ export function evaluateFinalization(input: {
   completedChapters: number
   answeredPlan: boolean
   needsAlternatives?: boolean
+  assessedDivergence?: boolean
 }): FinalizationVerdict {
   const { globalPlan, cognition, trajectory, completedChapters, answeredPlan } = input
   const conditions: FinalizationCondition[] = []
@@ -70,13 +120,22 @@ export function evaluateFinalization(input: {
   })
 
   // Alternative coverage: a comparison-flavoured task must have opened more
-  // than one direction; a pure fact question is exempt.
+  // than one direction; a pure fact question is exempt. "More than one" is
+  // counted after de-duplication, so two paraphrases of the same direction do
+  // not satisfy it. When the planner recorded no direction names at all, the
+  // gate falls back to a delivered EXPLORE chapter or an assessed strategic
+  // divergence phase. Research can satisfy such a phase without incrementing
+  // the EXPLORE counter.
   const needsAlternatives = input.needsAlternatives === true
+  const distinctDirections = distinctDirectionCount(cognition.directions)
+  const alternativesOk = !needsAlternatives
+    || distinctDirections >= 2
+    || (cognition.directions.length === 0 && (cognition.explored >= 1 || input.assessedDivergence === true))
   conditions.push({
     name: 'alternative_coverage',
-    ok: !needsAlternatives || cognition.explored >= 1 || cognition.directions.length >= 2,
+    ok: alternativesOk,
     detail: needsAlternatives
-      ? `explored=${cognition.explored}, directions=${cognition.directions.length}`
+      ? `distinct directions=${distinctDirections} (recorded ${cognition.directions.length}), explored=${cognition.explored}, assessed divergence=${input.assessedDivergence === true}`
       : 'the objective does not require an alternatives comparison',
   })
 

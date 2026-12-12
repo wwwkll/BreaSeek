@@ -130,6 +130,18 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 - `src/visual-draft.ts`：新增草稿态处理，避免把本地临时文件名带进图片内容或模型可见文本。
 - `src/prompts.ts`、`src/orchestrator.ts`、`src/visual.ts`：对应提示词与编排逻辑同步收紧。
 
+**开放问题发散恢复与任务申报式强制额度**（v3.31）
+
+- 根因：收敛门控启用后旧强制发散弧被关闭，而门控的 `alternative_coverage` 只由对比类关键词触发，开放观点问题（"怎么看/如何评价/本质上"）被豁免；叠加多轮提示词压缩删去具体发散素材句，M2 发散能力下降。
+- `src/prompts.ts`、`src/complexity.ts`、`src/orchestrator.ts`：分类器新增 `openEnded` 输出并接入门控 `needsAlternatives`；恢复 DIVERGE 素材句（外部来源与具体案例优先），细节剪枝与 exclusions 不得剪掉 DIVERGE 的核心素材（案例、反例、失效条件）。
+- `src/orchestrator.ts`：强制门控移到 applyDecision 的 FINAL 接受之前——原位置在"M2 FINAL 接受即终态"分支之后不可达，门控形同虚设；强制章目标要求新具体案例/反例/机制，禁止复述已有观点。
+- `src/strategic.ts`、`src/complexity.ts`：强制章额度改由 M2 按任务申报 `strategic_plan.forced_work_budget`（运行时钳制 1–4，缺省 2），不按复杂度写死；HIGH 强制收敛阀门与预算耗尽优先于任何申报额度，防无限发散的控制全部保留。
+- 测试：classify C1–C10 全过（新增 C9 开放问题强制发散、C10 有界问题不强制）；offline/sim 失败名单与基线逐条一致（13+4 均为既有失败，无回归）。
+- 路由反转：`confidentDirect` 只保留"明确编辑指令"一个快路径，删除"≤12 字无疑问词"琐碎分支与 2000 字延续阈值——祈使式请求（"帮我规划一次去南京的旅程"）与短追问（"详细说说"）不再被代码阀门放行，一律交 M2 分类；分类上下文只要存在上一轮回答就带上其目标，供 M2 判断延续意图。
+- 接管覆盖核对：接管且尚无已执行章节时，checkpoint 强制 M2 逐任务核对已交付回答——保留的任务必须指明延伸的已交付小节与新增判断，已覆盖的任务带理由取消，无缺口则 FINAL；修复"M1 直答完成后 M2 接管重复排章"。
+- 客套豁免开篇注入：`phaticMessage` 封闭客套集（好的/嗯/收到/谢谢/ok/thanks 等纯客套整句）只跳过"先简答一句话"开篇硬约束，路由不变仍交 M2 分类；带实质内容的混合句（"好的，帮我规划…"）不豁免。测试：classify C12（客套无开篇、仍分类、一步收敛无 steer；南京规划正例仍注入开篇）。
+- 开篇续写兜底： live  trace 暴露"M2 把两句话开篇误判为完整答案、0 章 FINAL 收工"。两层修复：① M2 checkpoint 注入事实前缀（下方文字只是硬约束开篇、M1 不会自行续写、空等无意义）；② FINAL 接受前的结构守卫——boundedOpening 且全程 0 章时拒绝 FINAL 并强制 `opening_continuation` 章（计入 forcedArc 额度、受阀门钳制）。另修 `finalizationAsked` 每轮只置一次不复位：强制章完成后整轮 FINAL 不再被重问、turn 以 partial:no-completion-decision 关闭；现强制派章时复位。测试：classify C13 复现 live 序列（空等×2→FINAL→强制续写→交付→整轮 FINAL 接受）。
+
 ---
 
 ## 证据边界
