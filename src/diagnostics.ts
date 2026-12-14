@@ -11,6 +11,7 @@
  */
 import type { CogConfig } from './config.ts'
 import { describe } from './switch.ts'
+import type { M2ThinkingMode, PlanPurpose } from './planner.ts'
 
 /** One invariant check: what was expected versus what was seen. */
 export interface Check {
@@ -54,6 +55,13 @@ export interface Inspection {
   workflow: string
   config: Record<string, unknown>
   switch: { on: boolean; armedTurn: number | null }
+  /** This session's floating-panel settings (mode/reference/revision marks). */
+  settings: {
+    m2ThinkingMode: M2ThinkingMode
+    answerBudgetChars: number | null
+    revision: number
+    ephemeral: boolean
+  } | null
   checks: Check[]
   /** Live orchestration snapshot, when a workflow provides one. */
   status: Record<string, unknown> | null
@@ -151,6 +159,12 @@ export function inspect(input: {
   continuationText: string
   chapterIds: string[]
   client?: ClientDiagnosis | null
+  settings?: {
+    m2ThinkingMode: M2ThinkingMode
+    answerBudgetChars: number | null
+    revision: number
+    ephemeral: boolean
+  } | null
 }): Inspection {
   const { config, workflow, sessionId, status, continuationText, chapterIds } = input
   const checks: Check[] = [
@@ -178,6 +192,12 @@ export function inspect(input: {
       name: 'no output cap invented',
       ok: config.m2MaxTokens === 0 || config.m2MaxTokens >= 512,
       detail: `m2MaxTokens=${config.m2MaxTokens} (0 means "no cap sent")`,
+    },
+    {
+      name: 'M2 request length is model-managed',
+      ok: true,
+      detail: 'no plugin token budget; the routed model and DSH own the window. Unknown window is reported as unknown, '
+        + 'and a new context segment opens only after a verifiable CONTEXT_WINDOW_EXCEEDED rejection.',
     },
     {
       name: 'switch is user-owned',
@@ -234,7 +254,13 @@ export function inspect(input: {
       trace: config.trace,
       m2MaxTokens: config.m2MaxTokens,
       m2TimeoutMs: config.m2TimeoutMs,
-      m2ContextTokenBudget: config.m2ContextTokenBudget,
+      m2ContextPolicy: {
+        requestLimit: 'model-managed (no plugin token cap)',
+        windowSource: 'llm.resolveModelInfo(provider, model).context.contextWindow when the adapter exposes it',
+        windowUnknown: 'reported as unknown per call; no fallback constant, percentage or model-size table',
+        inputEstimate: 'estimateTokens heuristic (UTF-16 code units / 4); display-only, never a request limit',
+        resetCondition: 'verified CONTEXT_WINDOW_EXCEEDED rejection only; one explicit new context segment',
+      },
       gateTimeoutMs: config.gateTimeoutMs,
       wakeThresholdTokens: config.wakeThresholdTokens,
       maxChapters: config.maxChapters,
@@ -244,8 +270,10 @@ export function inspect(input: {
       convergenceGate: config.convergenceGate,
       m1ReasoningEffort: config.m1ReasoningEffort,
       m2ReasoningEffort: config.m2ReasoningEffort,
+      answerBudgetChars: config.answerBudgetChars,
     },
     switch: describe(sessionId),
+    settings: input.settings ?? null,
     checks,
     status,
     client: input.client ?? null,
@@ -264,4 +292,209 @@ function categoryListDuplicate(ids: string[]): string {
   const dupes = [...seen.entries()].filter(([, count]) => count > 1)
   if (dupes.length === 0) return `${ids.length} chapter(s), all unique`
   return `duplicates: ${dupes.map(([id, count]) => `${id}×${count}`).join(', ')}`
+}
+
+/* ------------------------------------------------------------------ §4.4
+ * Floating-panel slim diagnostics.
+ *
+ * The panel shows ONLY档位 (thinking mode / request policy), 调用目的
+ * (purpose), 计数 (counts) and 耗时 (timings). It never carries user
+ * questions, visible body text, retrieval results, thinking content or full
+ * debug objects: every builder below accepts numbers, enums, ids and timing
+ * values, and defensively drops any content-bearing key that reaches it.
+ * Unknown renders as '—', which is distinct from zero.
+ */
+
+/** Trace event names owned by the review/state reporting (B emits them). */
+export const DIVERGENCE_REVIEW_EVENT = 'cog/divergence-review'
+export const ANSWER_STAGE_EVENT = 'cog/answer-stage'
+
+/** Allowed divergence-review dispositions. */
+export type DivergenceAction = 'EXPAND' | 'COVERED' | 'NO_GAIN' | 'BLOCKED'
+
+/** Content-free divergence-review record shape for trace/diagnostics. */
+export interface DivergenceReviewRecord {
+  turn: number
+  goalVersion: number
+  action: DivergenceAction
+  taskIds: string[]
+  refs: { taskId: string; outputRevision: number }[]
+  limitedReason?: string
+  elapsedMs?: number
+}
+
+/**
+ * Check that a trace payload carries only the allowed review fields.
+ * @param value - untrusted record.
+ * @returns true when it matches the content-free shape.
+ */
+export function isDivergenceReviewRecord(value: unknown): value is DivergenceReviewRecord {
+  if (value === null || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  if (typeof record.turn !== 'number' || typeof record.goalVersion !== 'number') return false
+  if (record.action !== 'EXPAND' && record.action !== 'COVERED'
+    && record.action !== 'NO_GAIN' && record.action !== 'BLOCKED') return false
+  if (!Array.isArray(record.taskIds) || !record.taskIds.every(id => typeof id === 'string')) return false
+  if (!Array.isArray(record.refs) || !record.refs.every(ref =>
+    ref !== null && typeof ref === 'object'
+    && typeof (ref as { taskId?: unknown }).taskId === 'string'
+    && typeof (ref as { outputRevision?: unknown }).outputRevision === 'number')) return false
+  return true
+}
+
+/** Render unknown as '—', never as zero. */
+export function fmtUnknown(value: number | null | undefined, unit = ''): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—'
+  return `${value}${unit}`
+}
+
+/**
+ * Deduplicate planner/trace request ids (`m2-*`, `call-*`) so retried
+ * `cog/m2-call` rows count once in the panel. Unknown entries are ignored.
+ * @param ids - raw recorded ids in arrival order.
+ * @returns unique ids, first-seen order.
+ */
+export function dedupeRequestIds(ids: readonly unknown[]): string[] {
+  const seen = new Set<string>()
+  for (const id of ids) {
+    if (typeof id !== 'string' || id === '') continue
+    seen.add(id)
+  }
+  return [...seen]
+}
+
+/** One blocking interval on the M1 critical path, in epoch milliseconds. */
+export interface BlockInterval {
+  startMs: number
+  endMs: number
+}
+
+/**
+ * Union overlapping blocking intervals so parallel planning is not
+ * double-counted as user-visible wait. Malformed intervals are skipped.
+ * @param intervals - blocking [start, end] spans.
+ * @returns the union length in milliseconds.
+ */
+export function unionBlockedMs(intervals: readonly unknown[]): number {
+  const spans: [number, number][] = []
+  for (const item of intervals) {
+    if (item === null || typeof item !== 'object') continue
+    const { startMs, endMs } = item as { startMs?: unknown; endMs?: unknown }
+    if (typeof startMs !== 'number' || typeof endMs !== 'number') continue
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue
+    spans.push([startMs, endMs])
+  }
+  spans.sort((a, b) => a[0] - b[0])
+  let total = 0
+  let cursorStart = -1
+  let cursorEnd = -1
+  for (const [start, end] of spans) {
+    if (cursorStart === -1) {
+      cursorStart = start
+      cursorEnd = end
+      continue
+    }
+    if (start <= cursorEnd) {
+      if (end > cursorEnd) cursorEnd = end
+    } else {
+      total += cursorEnd - cursorStart
+      cursorStart = start
+      cursorEnd = end
+    }
+  }
+  if (cursorStart !== -1) total += cursorEnd - cursorStart
+  return Math.round(total)
+}
+
+/** Slim per-turn status for the floating panel: counts and timings only. */
+export interface SlimTurnView {
+  thinkingMode: M2ThinkingMode
+  /** Last call purpose, or '—' when unknown. */
+  purpose: PlanPurpose | '—'
+  /** Whether the last call sent `reasoningEffort: 'off'` or omitted it. */
+  requestPolicy: 'off' | 'default' | '—'
+  plannerCalls: number | null
+  plannerFailures: number | null
+  avgPlannerLatencyMs: number | null
+  /** M1 user-visible blocked wait (union of blocking intervals). */
+  m1BlockedMs: number | null
+  /** Turn pressure score/band from this turn's own snapshot. */
+  pressureScore: number | null
+  pressureBand: 'low' | 'medium' | 'high' | '—'
+  /** Reference chars from the turn snapshot (`turn.lengthBudget`). */
+  referenceChars: number | null
+  visibleChars: number | null
+  completedTasks: number | null
+}
+
+/**
+ * Build the panel's slim turn view from an `Orchestrator.status` turn plus
+ * the session's resolved settings. Only numeric/enum fields are read; any
+ * content-bearing key (`goal`, `text`, `query`, `results`, …) is ignored and
+ * never forwarded, even if present on the input.
+ * @param turn - the `turn` object from `Orchestrator.status` (or null).
+ * @param settings - resolved session settings (mode + reference override).
+ * @param blocks - optional blocking intervals for the M1-wait union.
+ * @returns the content-free view; everything unknown is null/'—'.
+ */
+export function buildSlimTurnView(
+  turn: unknown,
+  settings: { m2ThinkingMode?: unknown; answerBudgetChars?: unknown },
+  blocks: readonly unknown[] = [],
+): SlimTurnView {
+  const mode: M2ThinkingMode = settings.m2ThinkingMode === 'key' || settings.m2ThinkingMode === 'full'
+    ? settings.m2ThinkingMode
+    : 'off'
+  const view: SlimTurnView = {
+    thinkingMode: mode,
+    purpose: '—',
+    requestPolicy: '—',
+    plannerCalls: null,
+    plannerFailures: null,
+    avgPlannerLatencyMs: null,
+    m1BlockedMs: blocks.length === 0 ? null : unionBlockedMs(blocks),
+    pressureScore: null,
+    pressureBand: '—',
+    referenceChars: typeof settings.answerBudgetChars === 'number' ? settings.answerBudgetChars : null,
+    visibleChars: null,
+    completedTasks: null,
+  }
+  if (turn === null || typeof turn !== 'object') return view
+  const record = turn as Record<string, unknown>
+  const metrics = record.metrics as Record<string, unknown> | undefined
+  if (metrics !== undefined && metrics !== null && typeof metrics === 'object') {
+    if (typeof metrics.plannerCalls === 'number') view.plannerCalls = metrics.plannerCalls
+    if (typeof metrics.plannerFailures === 'number') view.plannerFailures = metrics.plannerFailures
+    const latencies = metrics.plannerLatencyMs
+    if (Array.isArray(latencies) && latencies.length > 0
+      && latencies.every(item => typeof item === 'number')) {
+      view.avgPlannerLatencyMs = Math.round(
+        (latencies as number[]).reduce((sum, item) => sum + item, 0) / latencies.length,
+      )
+    }
+    const waits = metrics.gateWaitMs
+    if (view.m1BlockedMs === null && Array.isArray(waits)
+      && waits.every(item => typeof item === 'number')) {
+      // Legacy fallback: only durations were recorded, no intervals.
+      view.m1BlockedMs = Math.round((waits as number[]).reduce((sum, item) => sum + item, 0))
+    }
+  }
+  const pressure = record.pressure as { score?: unknown; band?: unknown } | undefined
+  if (pressure !== undefined && pressure !== null && typeof pressure === 'object') {
+    if (typeof pressure.score === 'number' && Number.isFinite(pressure.score)) {
+      view.pressureScore = Math.round(pressure.score * 10) / 10
+    }
+    if (pressure.band === 'low' || pressure.band === 'medium' || pressure.band === 'high') {
+      view.pressureBand = pressure.band
+    }
+  }
+  // The turn snapshot is authoritative (§4.3): prefer `turn.lengthBudget`
+  // over any global when the snapshot carries it.
+  if (typeof record.lengthBudget === 'number' && Number.isFinite(record.lengthBudget)) {
+    view.referenceChars = record.lengthBudget
+  }
+  const observerChars = record.answerChars
+  if (typeof observerChars === 'number' && Number.isFinite(observerChars)) view.visibleChars = observerChars
+  if (typeof record.completedCount === 'number') view.completedTasks = record.completedCount
+  return view
 }

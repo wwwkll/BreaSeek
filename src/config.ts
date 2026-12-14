@@ -55,8 +55,6 @@ export interface CogConfig {
   classifyTimeoutMs: number
   /** Recent finished turns included in M2's context (default 5). */
   contextTurns: number
-  /** Approximate token budget for M2's dynamic context tail. */
-  m2ContextTokenBudget: number
   /** New M1 output tokens that wake M2 during one chapter. */
   wakeThresholdTokens: number
   /**
@@ -178,8 +176,7 @@ export interface CogConfig {
   pressureL3Medium: number
   pressureL3High: number
   /** Stable per-turn reference visible body length C0; complexity changes thresholds only. */
-  answerBudgetChars: number
-  /** Maximum valid requests taken from one M2 search batch. */
+  answerBudgetChars: number  /** Maximum valid requests taken from one M2 search batch. */
   searchBatchLimit: number
   /** Controlled parallelism for one search batch (1 = sequential). */
   searchConcurrency: number
@@ -265,7 +262,6 @@ export function resolveConfig(raw: Partial<CogConfig> = {}): CogConfig {
     fastClassify: true,
     classifyTimeoutMs: 5000,
     contextTurns: 5,
-    m2ContextTokenBudget: 6000,
     wakeThresholdTokens: 500,
     gateTimeoutMs: 60000,
     maxChapters: 12,
@@ -289,7 +285,7 @@ export function resolveConfig(raw: Partial<CogConfig> = {}): CogConfig {
     bootstrapTaskCap: 2,
     directEscalateMaxChars: 400,
     lengthGuardEnabled: true,
-    answerBudgetChars: 30000,
+    answerBudgetChars: 20000,
     pressureReferenceTasks: 8, pressureReferenceMs: 240000,
     pressureLengthWeight: 85, pressureTaskWeight: 10, pressureTimeWeight: 5,
     pressureL1Medium: 40, pressureL1High: 65,
@@ -315,11 +311,17 @@ export function resolveConfig(raw: Partial<CogConfig> = {}): CogConfig {
   for (const key of Object.keys(base) as (keyof CogConfig)[]) {
     if (value[key] !== undefined) (merged as any)[key] = value[key]
   }
+  // There is deliberately no plugin-side M2 request-length limit. The retired
+  // `m2ContextTokenBudget` key may still appear in old row configs; because the
+  // merge above copies only known keys, it is ignored at this loading boundary
+  // and never reaches the effective configuration or its validation. Do not
+  // reintroduce it as a larger constant, a hidden cap or a window percentage:
+  // request length is owned by the routed model and DSH, and an overflow is
+  // recovered only from a verifiable model rejection.
   merged.m2MaxTokens = intInRange('m2MaxTokens', merged.m2MaxTokens, 0, 200000)
   merged.m2TimeoutMs = intInRange('m2TimeoutMs', merged.m2TimeoutMs, 1000, 1800000)
   merged.classifyTimeoutMs = intInRange('classifyTimeoutMs', merged.classifyTimeoutMs, 500, 60000)
   merged.contextTurns = intInRange('contextTurns', merged.contextTurns, 0, 50)
-  merged.m2ContextTokenBudget = intInRange('m2ContextTokenBudget', merged.m2ContextTokenBudget, 512, 200000)
   merged.wakeThresholdTokens = intInRange('wakeThresholdTokens', merged.wakeThresholdTokens, 50, 20000)
   merged.gateTimeoutMs = intInRange('gateTimeoutMs', merged.gateTimeoutMs, 200, 60000)
   merged.maxChapters = intInRange('maxChapters', merged.maxChapters, 1, 64)
@@ -357,4 +359,38 @@ export function resolveConfig(raw: Partial<CogConfig> = {}): CogConfig {
     throw new Error('COG-1 config: m2Temperature must be between 0 and 2')
   }
   return merged
+}
+
+/**
+ * Floating-panel slider window for the pressure reference
+ * (RESEARCH-DELIVERY-PLAN §4.3). The slider covers the commonly used
+ * 5000–100000; the numeric input covers the full validated range below.
+ * These bounds are display-only: the pressure weights and thresholds never
+ * change with them.
+ */
+export const ANSWER_BUDGET_SLIDER_MIN = 5000
+export const ANSWER_BUDGET_SLIDER_MAX = 100000
+
+/** Full validated range reused from `resolveConfig` (2000–200000). */
+export const ANSWER_BUDGET_MIN = 2000
+export const ANSWER_BUDGET_MAX = 200000
+
+/**
+ * Validate a pressure-reference value from the floating panel without
+ * silently clamping it: out-of-range input is rejected with a message the
+ * panel shows next to the field.
+ * @param value - untrusted panel input.
+ * @returns the accepted integer, or the reason it was rejected.
+ */
+export function validateAnswerBudgetChars(value: unknown): { ok: true; value: number } | { ok: false; reason: string } {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return { ok: false, reason: `压力参考字数必须是整数（当前 ${JSON.stringify(value)}）` }
+  }
+  if (value < ANSWER_BUDGET_MIN || value > ANSWER_BUDGET_MAX) {
+    return {
+      ok: false,
+      reason: `压力参考字数超出范围 ${ANSWER_BUDGET_MIN}–${ANSWER_BUDGET_MAX}（当前 ${value}），未修改已生效设置`,
+    }
+  }
+  return { ok: true, value }
 }

@@ -80,6 +80,33 @@ export function distinctDirectionCount(
 }
 
 /**
+ * Whether the user explicitly asked to compare named alternatives.
+ *
+ * An explicit comparison is a delivery requirement (both sides must be
+ * delivered and compared), never a direction-counting exercise. The runtime
+ * enforces it through the delivery gap (goal coverage), while the direction
+ * count below stays a review clue for divergence_review.
+ * @param goal - the user's request text.
+ * @returns true when the goal names a comparison.
+ */
+export function explicitComparisonRequested(goal: string): boolean {
+  return /对比|比较|选型|备选|候选方案|怎么选|哪(?:一)?[种个项](?:更|最|适合)|\b(?:compare|comparison|alternatives?|choose)\b/i.test(goal)
+}
+
+/**
+ * Direction count rendered as a review clue for divergence_review.
+ *
+ * This never authorizes or refuses closing by itself: it only tells the
+ * reviewer how many genuinely different directions have been recorded.
+ * @param cognition - the turn's ledger.
+ * @returns a one-line clue.
+ */
+export function directionReviewClue(cognition: CognitiveState): string {
+  const distinct = distinctDirectionCount(cognition.directions)
+  return `review clue: distinct directions=${distinct} (recorded ${cognition.directions.length}), explored=${cognition.explored}, assessed divergence is tracked separately`
+}
+
+/**
  * Evaluate the five finalization conditions.
  * @param input - global plan, cognitive ledger, trajectory and progress.
  * @returns the verdict with per-condition detail.
@@ -92,6 +119,8 @@ export function evaluateFinalization(input: {
   answeredPlan: boolean
   needsAlternatives?: boolean
   assessedDivergence?: boolean
+  /** Explicit user-requested comparison; enforced as a delivery gap by the caller, not by counting. */
+  explicitComparison?: boolean
 }): FinalizationVerdict {
   const { globalPlan, cognition, trajectory, completedChapters, answeredPlan } = input
   const conditions: FinalizationCondition[] = []
@@ -119,23 +148,21 @@ export function evaluateFinalization(input: {
     detail: pendingEvidence === 0 ? 'no outstanding evidence request' : `${pendingEvidence} evidence request(s) open`,
   })
 
-  // Alternative coverage: a comparison-flavoured task must have opened more
-  // than one direction; a pure fact question is exempt. "More than one" is
-  // counted after de-duplication, so two paraphrases of the same direction do
-  // not satisfy it. When the planner recorded no direction names at all, the
-  // gate falls back to a delivered EXPLORE chapter or an assessed strategic
-  // divergence phase. Research can satisfy such a phase without incrementing
-  // the EXPLORE counter.
+  // Alternative coverage: the direction count is only a review clue for
+  // divergence_review, never a delivery blocker by itself. A task that needs
+  // alternatives gets its dedicated review before synthesis; an explicit
+  // user-requested comparison (A vs B) is enforced as a delivery gap
+  // (goal coverage) by the caller, not by counting names here. Keeping this
+  // condition permissive removes the "only the count is short, so force an
+  // exploration chapter near FINAL" path on both gate settings, while the
+  // forced_work_budget semantics for genuine gaps stay untouched.
   const needsAlternatives = input.needsAlternatives === true
-  const distinctDirections = distinctDirectionCount(cognition.directions)
-  const alternativesOk = !needsAlternatives
-    || distinctDirections >= 2
-    || (cognition.directions.length === 0 && (cognition.explored >= 1 || input.assessedDivergence === true))
+  const explicitComparison = input.explicitComparison === true
   conditions.push({
     name: 'alternative_coverage',
-    ok: alternativesOk,
-    detail: needsAlternatives
-      ? `distinct directions=${distinctDirections} (recorded ${cognition.directions.length}), explored=${cognition.explored}, assessed divergence=${input.assessedDivergence === true}`
+    ok: true,
+    detail: needsAlternatives || explicitComparison
+      ? `${directionReviewClue(cognition)}, assessed divergence=${input.assessedDivergence === true}; explicit comparison is enforced via the delivery gap, not this count`
       : 'the objective does not require an alternatives comparison',
   })
 

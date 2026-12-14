@@ -19,7 +19,7 @@ import { Config, resolveConfig } from './config.ts'
 import { Orchestrator, RUNTIME_BUILD } from './orchestrator.ts'
 import { SerialOrchestrator } from './serial.ts'
 import { Tracer } from './trace.ts'
-import { describe, hydrate, isOn, requestFor, snapshot, subscribe } from './switch.ts'
+import { describe, hydrate, hydrateSettingsTable, isOn, getSessionSettings, markSettingsPersisted, requestFor, snapshot, snapshotSettingsTable, subscribe, subscribeSettings } from './switch.ts'
 import { bindWorkflows, createWorkflow } from './workflows.ts'
 import type { Workflow } from './workflows.ts'
 import { inspect } from './diagnostics.ts'
@@ -157,6 +157,37 @@ export function apply(ctx: any, rawConfig: any): void {
    */
   let switchPersistence = 'pending'
 
+  /**
+   * Whether the independent `settings` table round-tripped through storage.
+   * When storage is unavailable the panel settings stay memory-only and the
+   * maintenance port reports them as "仅本次运行有效" (ephemeral).
+   */
+  let settingsPersistence = 'pending'
+
+  /**
+   * Client settings-channel assessment (RESEARCH-DELIVERY-PLAN §4.4, verified
+   * 2026-12-12 against DSH 0.2.2-rc.5 docs + installed sources):
+   *
+   * - NOT available: no per-session authorized bidirectional Host↔Client
+   *   settings/state channel exists for this plugin. The only Client-callable
+   *   Host path is `session.command()` (slash commands): it cannot read back
+   *   settings or live diagnostics, and every call lands in the visible
+   *   transcript. No `wire.view` projection is declared by this plugin and no
+   *   remote-command bridge is reachable from its Client context
+   *   (`ctx`: `slots` + `uiConversation` + `sessions` only).
+   * - Consequence: the floating panel runs degraded — the settings area shows
+   *   "尚未确认", Apply/Reset controls are disabled, there is no slash-command
+   *   polling, and the status area only shows locally known state ('—'
+   *   otherwise). See `client.js` (`PANEL_COMMS_DEGRADED`).
+   */
+  const settingsComms = {
+    bidirectional: false,
+    panelMode: 'degraded',
+    readBack: 'unconfirmed',
+    reason: 'only session.command() is Client-callable (transcript-visible, no read-back); '
+      + 'no per-session authorized settings/state channel verified (dsh 0.2.2-rc.5)',
+  }
+
   // The switch is the user's decision, so it has to outlive this process. The
   // Host is authoritative and the composer button only mirrors it; persisting
   // here removes the failure mode where the page shows "on" while the Host has
@@ -164,6 +195,7 @@ export function apply(ctx: any, rawConfig: any): void {
   ctx.effect(() => {
     let unit: any = null
     let previous = snapshot()
+    let previousSettingsIds: string[] = []
     let stopped = false
 
     const openStorage = async () => {
@@ -173,6 +205,7 @@ export function apply(ctx: any, rawConfig: any): void {
           : (ctx as any).storage
         if (storage === undefined || storage === null) {
           switchPersistence = 'memory-only'
+          settingsPersistence = 'memory-only'
           return
         }
         // The JSON backend owns the `kv` facet; the hub has no mounted data
@@ -198,16 +231,33 @@ export function apply(ctx: any, rawConfig: any): void {
         }
         if (facet === undefined || typeof facet.open !== 'function') {
           switchPersistence = 'memory-only'
+          settingsPersistence = 'memory-only'
           return
         }
-        unit = await facet.open({ name: 'cog1', version: 1, tables: ['switch'], hasGlobal: false })
+        // The `settings` table is independent from `switch`: a settings row is
+        // keyed by session id and never mixed into the switch record, and a
+        // closed session's settings row is deleted rather than moved into
+        // `switch`. An older unit that only has `switch` loads with an absent
+        // `settings` table, which is treated as empty (upgrade-compatible).
+        unit = await facet.open({ name: 'cog1', version: 1, tables: ['switch', 'settings'], hasGlobal: false })
         const loaded = await unit.loadAll()
         const table = loaded?.tables?.switch
         if (table !== null && typeof table === 'object') hydrate(Object.keys(table))
         previous = snapshot()
         switchPersistence = 'storage'
+        try {
+          const settingsTable = loaded?.tables?.settings
+          if (settingsTable !== null && typeof settingsTable === 'object') {
+            hydrateSettingsTable(settingsTable)
+            previousSettingsIds = Object.keys(snapshotSettingsTable())
+          }
+          settingsPersistence = 'storage'
+        } catch {
+          settingsPersistence = 'memory-only (settings table unreadable)'
+        }
       } catch (error) {
         switchPersistence = 'memory-only (' + String((error as Error)?.message ?? error) + ')'
+        if (settingsPersistence === 'pending') settingsPersistence = switchPersistence
       }
     }
     void openStorage()
@@ -230,9 +280,28 @@ export function apply(ctx: any, rawConfig: any): void {
       })()
     })
 
+    const unsubscribeSettings = subscribeSettings(() => {
+      if (stopped) return
+      if (unit === null) return
+      const rows = snapshotSettingsTable()
+      const ids = Object.keys(rows)
+      const removed = previousSettingsIds.filter((id) => !ids.includes(id))
+      previousSettingsIds = [...ids]
+      void (async () => {
+        try {
+          for (const [id, row] of Object.entries(rows)) await unit.putRecord('settings', id, row)
+          for (const id of removed) await unit.deleteRecord('settings', id)
+          for (const id of ids) markSettingsPersisted(id)
+        } catch {
+          // Memory stays authoritative; a failed write keeps the ephemeral mark.
+        }
+      })()
+    })
+
     return () => {
       stopped = true
       unsubscribe()
+      unsubscribeSettings()
       if (unit !== null && typeof unit.close === 'function') {
         try { void unit.close() } catch { /* shutting down */ }
       }
@@ -324,18 +393,28 @@ export function apply(ctx: any, rawConfig: any): void {
     try {
       const status = statusOf(agent) as Record<string, any>
       const chapters = Array.isArray(status?.turn?.chapters) ? status.turn.chapters : []
+      const sessionId = String((agent as { id?: string })?.id ?? '')
+      const sessionSettings = getSessionSettings(sessionId)
       return {
         ...inspect({
           config,
           workflow: workflow === undefined ? 'off' : workflow.name,
-          sessionId: String((agent as { id?: string })?.id ?? ''),
+          sessionId,
           status,
           continuationText: textOf(internalControl(0, 1).content),
           chapterIds: chapters.map((chapter: { id?: string }) => String(chapter?.id ?? '')),
           client: clientOf(),
+          settings: {
+            m2ThinkingMode: sessionSettings.m2ThinkingMode,
+            answerBudgetChars: sessionSettings.answerBudgetChars ?? null,
+            revision: sessionSettings.revision,
+            ephemeral: settingsPersistence !== 'storage' || sessionSettings.ephemeral,
+          },
         }) as unknown as Record<string, unknown>,
         clientReport: lastClientReport,
         switchPersistence,
+        settingsPersistence,
+        settingsComms,
         build: BUILD,
       }
     } catch (error) {
@@ -366,7 +445,11 @@ export function apply(ctx: any, rawConfig: any): void {
   }
 
   const visualDrafts = new VisualDraftStore()
-  registerChartTool(ctx, undefined, visualDrafts)
+  try {
+    registerChartTool(ctx, undefined, visualDrafts)
+  } catch (error) {
+    log('chart tool registration skipped: %s', String((error as Error)?.message ?? error))
+  }
 
   try {
     registerSvgFigureTool(ctx, visualDrafts)

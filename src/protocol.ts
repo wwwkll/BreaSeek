@@ -1,6 +1,6 @@
 /** Structured planning protocol: parsing, validation, and decision coercion. */
-import { asDecision, asStatus, asStrategy } from './plan.ts'
-import type { Chapter, ChapterBlueprint, DecisionKind, GateState, PlanningDecision, TaskCompletion } from './plan.ts'
+import { asDecision, asStatus, asStrategy, coerceStrategy, asExpressionIntent, asGlobalStage, asDivergenceReview } from './plan.ts'
+import type { Chapter, ChapterBlueprint, ChapterNormalizationNote, DecisionKind, GateState, PlanningDecision, TaskCompletion } from './plan.ts'
 import { asGlobalPlan, asPlanningLevel, levelForMode } from './globalplan.ts'
 import type { PlanningLevel } from './globalplan.ts'
 import { asCandidates } from './candidates.ts'
@@ -8,7 +8,8 @@ import { asFindings } from './editorial.ts'
 import { asTrigger } from './rollback.ts'
 import { asStrategicPlan } from './strategic.ts'
 import { asComplexityOverride, asRemainingOverride } from './complexity.ts'
-import { asDirection } from './direction.ts'
+import { coerceDirection, isDeliveryDirectionWord } from './direction.ts'
+import type { CognitiveDirection } from './direction.ts'
 import type { QueueOperation } from './queue.ts'
 
 /** Outcome of reading one M2 response. */
@@ -175,9 +176,44 @@ export function asChapter(raw: unknown, index: number, version: number): Chapter
   const sectionIntent = asString(record.section_intent ?? record.sectionIntent).trim()
   const transitionIntent = asString(record.transition_intent ?? record.transitionIntent).trim()
   const presentationRaw = asString(record.presentation_mode ?? record.presentationMode).trim().toLowerCase()
+  // A strategy alias such as EVALUATE still names a cognitive move even when
+  // `direction` is omitted; the derived move is used for the parsed task but is
+  // never registered as an explicit patch field (see updateFields below).
   const operationDirections: Record<string, string> = { GATHER: 'DIVERGE', GENERATE: 'DIVERGE', EXTRACT: 'EXTRACT', EVALUATE: 'CONVERGE', SYNTHESIZE: 'FINALIZE' }
-  const directionRaw = asString(record.direction ?? record.cognitive_direction ?? operationDirections[asString(record.strategy).toUpperCase()]).trim()
-  const direction = directionRaw === '' ? undefined : asDirection(directionRaw, 'CONVERGE')
+  const rawStrategyName = asString(record.strategy).trim().toUpperCase()
+  const strategyDirection = operationDirections[rawStrategyName] ?? (coerceStrategy(record.strategy) === 'FINALIZE' ? 'FINALIZE' : undefined)
+  const explicitDirectionRaw = asString(record.direction ?? record.cognitive_direction).trim()
+  const expressionIntentRaw = asString(record.expression_intent ?? record.expressionIntent ?? record.expression).trim()
+  // Parser corrections are recorded, never silently swallowed (handoff §3.1):
+  // a `direction: "DELIVERY"` is an expression intent, and an unusable enum
+  // value is dropped so it cannot overwrite a valid historical value.
+  const normalization: ChapterNormalizationNote[] = []
+  let direction: CognitiveDirection | undefined
+  let directionProvided = false
+  if (explicitDirectionRaw === '') {
+    direction = strategyDirection === undefined ? undefined : coerceDirection(strategyDirection)
+  } else if (isDeliveryDirectionWord(explicitDirectionRaw)) {
+    direction = strategyDirection === undefined ? 'CONVERGE' : (coerceDirection(strategyDirection) ?? 'CONVERGE')
+    directionProvided = true
+    normalization.push({ field: 'direction', from: explicitDirectionRaw, to: direction, reason: 'direction-delivery' })
+  } else {
+    const coerced = coerceDirection(explicitDirectionRaw)
+    if (coerced === undefined) normalization.push({ field: 'direction', from: explicitDirectionRaw, reason: 'illegal-direction' })
+    else { direction = coerced; directionProvided = true }
+  }
+  let expressionIntent = asExpressionIntent(expressionIntentRaw === '' ? undefined : expressionIntentRaw)
+  let expressionIntentProvided = expressionIntent !== undefined
+  if (expressionIntentRaw !== '' && expressionIntent === undefined) {
+    normalization.push({ field: 'expressionIntent', from: expressionIntentRaw, reason: 'unknown-expression-intent' })
+  }
+  // Recover the delivery intent the planner put in the wrong field. This is
+  // the one case where an omitted expression_intent is filled in, and it is
+  // recorded so planning feedback can show the repair.
+  if (directionProvided && isDeliveryDirectionWord(explicitDirectionRaw) && expressionIntent === undefined) {
+    expressionIntent = 'DELIVERY'
+    expressionIntentProvided = true
+    normalization.push({ field: 'expressionIntent', from: '(omitted)', to: 'DELIVERY', reason: 'direction-delivery' })
+  }
   const presentationMode: Chapter['presentationMode'] = presentationRaw === 'new-section' || presentationRaw === 'new_section'
     ? 'new-section'
     : presentationRaw === 'sub-section' || presentationRaw === 'sub_section'
@@ -185,22 +221,38 @@ export function asChapter(raw: unknown, index: number, version: number): Chapter
       : presentationRaw === 'continue'
         ? 'continue'
         : undefined
-  const fieldAliases: Record<string, string[]> = {
-    title: ['title', 'name'], objective: ['objective', 'task', 'goal'], strategy: ['strategy'], status: ['status'],
-    phase: ['phase', 'phase_id', 'parent_phase'], dependencies: ['dependencies', 'depends_on', 'requires', 'needs'],
-    framework: ['framework', 'analysis_framework', 'research_framework'], inputs: ['inputs', 'established_findings', 'available_findings'],
-    expectedOutput: ['expected_output', 'expectedOutput', 'deliverable'], scope: ['scope', 'scope_boundaries'], exclusions: ['exclusions', 'out_of_scope', 'not_here'],
-    direction: ['direction', 'cognitive_direction'], covers: ['covers', 'satisfies', 'phase_outcomes'],
-    premise: ['premise', 'builds_on_decision', 'based_on'], adds: ['adds', 'new_judgment', 'adds_judgment'],
-    supplementFor: ['supplement_for', 'supplementFor'],
-    evidenceIndependent: ['evidence_independent'], sectionTitle: ['section_title', 'sectionTitle'],
-    sectionIntent: ['section_intent', 'sectionIntent'], transitionIntent: ['transition_intent', 'transitionIntent'],
-    presentationMode: ['presentation_mode', 'presentationMode'], blueprint: ['blueprint', 'questions', 'questions_to_answer', 'research', 'research_requirements', 'evidence_needed', 'analysis_dimensions', 'dimensions', 'required_content', 'required', 'expected_findings', 'expected', 'avoid', 'completion_criteria', 'done_when'],
-  }
-  const updateFields = Object.entries(fieldAliases).filter(([, names]) => names.some(name => Object.hasOwn(record, name))).map(([field]) => field)
-  if (updateFields.includes('strategy') && operationDirections[asString(record.strategy).toUpperCase()] !== undefined && !updateFields.includes('direction')) updateFields.push('direction')
+  // Field presence means "actually assigned a usable value", not "the key was
+  // in the JSON". Registering an empty/misspelled enum let a partial update
+  // erase a valid historical value on the merged task.
+  const has = (...keys: string[]): boolean => keys.some(key => Object.hasOwn(record, key))
+  const rawTitle = asString(record.title ?? record.name).trim()
+  const rawObjective = asString(record.objective ?? record.task ?? record.goal).trim()
+  const updateFields: string[] = []
+  const assign = (field: string, applied: boolean): void => { if (applied) updateFields.push(field) }
+  assign('title', rawTitle !== '')
+  assign('objective', rawObjective !== '')
+  assign('strategy', coerceStrategy(record.strategy) !== undefined)
+  assign('status', ['COMMITTED', 'TENTATIVE', 'LOCKED', 'RUNNING', 'COMPLETED', 'CANCELLED'].includes(asString(record.status).trim().toUpperCase()))
+  assign('phase', phase !== '')
+  assign('dependencies', has('dependencies', 'depends_on', 'requires', 'needs'))
+  assign('framework', has('framework', 'analysis_framework', 'research_framework'))
+  assign('inputs', has('inputs', 'established_findings', 'available_findings'))
+  assign('expectedOutput', expectedOutput !== '')
+  assign('scope', has('scope', 'scope_boundaries'))
+  assign('exclusions', has('exclusions', 'out_of_scope', 'not_here'))
+  assign('covers', has('covers', 'satisfies', 'phase_outcomes', 'covers_outcomes'))
+  assign('premise', premise !== '')
+  assign('adds', adds !== '')
+  assign('supplementFor', supplementFor !== '')
+  assign('evidenceIndependent', record.evidence_independent === true)
+  assign('sectionTitle', sectionTitle !== '')
+  assign('sectionIntent', sectionIntent !== '')
+  assign('transitionIntent', transitionIntent !== '')
+  assign('presentationMode', presentationMode !== undefined)
+  assign('direction', directionProvided)
+  assign('expressionIntent', expressionIntentProvided)
   if (headingPlan !== undefined) updateFields.push('headingPlan')
-  if (updateFields.includes('blueprint')) updateFields.push('blueprintFrom')
+  if (blueprint !== undefined) { updateFields.push('blueprint'); updateFields.push('blueprintFrom') }
   return {
     updateFields,
     id: id !== '' ? id : `C${index + 1}`,
@@ -211,13 +263,13 @@ export function asChapter(raw: unknown, index: number, version: number): Chapter
     origin: version,
     ...record.evidence_independent === true ? { evidenceIndependent: true } : {},
     ...phase === '' ? {} : { phase },
-    ...dependencies.length === 0 ? {} : { dependencies },
-    ...framework.length === 0 ? {} : { framework },
-    ...inputs.length === 0 ? {} : { inputs },
+    ...dependencies.length === 0 && !updateFields.includes('dependencies') ? {} : { dependencies },
+    ...framework.length === 0 && !updateFields.includes('framework') ? {} : { framework },
+    ...inputs.length === 0 && !updateFields.includes('inputs') ? {} : { inputs },
     ...expectedOutput === '' ? {} : { expectedOutput },
-    ...scope.length === 0 ? {} : { scope },
-    ...exclusions.length === 0 ? {} : { exclusions },
-    ...covers.length === 0 ? {} : { covers },
+    ...scope.length === 0 && !updateFields.includes('scope') ? {} : { scope },
+    ...exclusions.length === 0 && !updateFields.includes('exclusions') ? {} : { exclusions },
+    ...covers.length === 0 && !updateFields.includes('covers') ? {} : { covers },
     ...premise === '' ? {} : { premise },
     ...adds === '' ? {} : { adds },
     ...supplementFor === '' ? {} : { supplementFor },
@@ -227,6 +279,8 @@ export function asChapter(raw: unknown, index: number, version: number): Chapter
     ...transitionIntent === '' ? {} : { transitionIntent },
     ...presentationMode === undefined ? {} : { presentationMode },
     ...direction === undefined ? {} : { direction },
+    ...expressionIntent === undefined ? {} : { expressionIntent },
+    ...normalization.length === 0 ? {} : { normalization },
     ...completion === undefined ? {} : { completion },
     ...blueprint === undefined ? {} : { blueprint, blueprintFrom: 'planner' as const },
   }
@@ -249,6 +303,35 @@ export function asChapters(raw: unknown, version: number): Chapter[] {
 }
 
 /**
+ * Detect an explicit contradiction between the two reader-facing planning
+ * fields on one task.
+ *
+ * `direction` says what research move the task makes; `expression_intent` says
+ * what the reader gets. Most pairs are compatible (a CONVERGE task may deliver),
+ * so only unambiguous contradictions are rejected here, with a precise reason
+ * instead of silently guessing which field the planner meant (handoff §3.1).
+ * @param task - untrusted task object.
+ * @returns a precise conflict description, or undefined when the pair is usable.
+ */
+function expressionIntentConflict(task: Record<string, unknown>): string | undefined {
+  const directionRaw = asString(task.direction ?? task.cognitive_direction).trim()
+  const intent = asExpressionIntent(task.expression_intent ?? task.expressionIntent ?? task.expression)
+  if (directionRaw === '' || intent === undefined) return undefined
+  const direction = isDeliveryDirectionWord(directionRaw) ? 'DELIVERY' : coerceDirection(directionRaw)
+  if (direction === undefined) return undefined
+  if (direction === 'FINALIZE' && intent !== 'DELIVERY') {
+    return `direction FINALIZE conflicts with expression_intent ${intent}; FINALIZE means the reader gets DELIVERY. Set expression_intent DELIVERY, or use direction CONVERGE with expression_intent ${intent}`
+  }
+  if (direction === 'DELIVERY' && intent !== 'DELIVERY') {
+    return `direction DELIVERY conflicts with expression_intent ${intent}; DELIVERY belongs in expression_intent, not direction. Set expression_intent DELIVERY, or use a legal direction DIVERGE|EXTRACT|CONVERGE|FINALIZE`
+  }
+  if ((direction === 'DIVERGE' || direction === 'EXTRACT') && intent === 'DELIVERY') {
+    return `direction ${direction} conflicts with expression_intent DELIVERY; a delivery part follows convergence. Use direction CONVERGE or FINALIZE for DELIVERY, or set expression_intent FINDING|ANALYSIS while still diverging`
+  }
+  return undefined
+}
+
+/**
  * Parse and validate one M2 response.
  * @param text - raw model text.
  * @param version - the plan version the request carried.
@@ -268,8 +351,19 @@ export function parseDecision(text: string, version: number): ParsedDecision {
   const rawTasks = record.chapters ?? record.tasks ?? record.future_stages ?? record.future_chapters ?? record.stages
   const allowedStrategies = new Set(['RESEARCH', 'EXPLORE', 'ANALYZE', 'DEEPEN', 'SUMMARIZE', 'CHALLENGE', 'CONVERGE', 'VERIFY', 'REVIEW', 'FINALIZE', 'UNDERSTAND', 'GATHER', 'GENERATE', 'EVALUATE', 'SYNTHESIZE', 'EXTRACT'])
   const strategyTasks = [...(Array.isArray(rawTasks) ? rawTasks : []), ...(Array.isArray(record.operations) ? record.operations.filter(op => op?.op === 'INSERT').map(op => op.task) : [])]
-  for (const task of strategyTasks) if (typeof task?.strategy === 'string' && !allowedStrategies.has(task.strategy.trim().toUpperCase())) {
-    return { ok: false, reason: `unsupported strategy ${task.strategy}; use a declared strategy or supported cognitive-operation alias` }
+  const taskLabel = (task: unknown, index: number): string => {
+    if (task === null || typeof task !== 'object') return `#${index + 1}`
+    const label = asString((task as Record<string, unknown>).id ?? (task as Record<string, unknown>).task_id
+      ?? (task as Record<string, unknown>).chapter_id ?? (task as Record<string, unknown>).stage_id).trim()
+    return label === '' ? `#${index + 1}` : label
+  }
+  for (const [index, task] of strategyTasks.entries()) {
+    if (task === null || typeof task !== 'object') continue
+    if (typeof task.strategy === 'string' && !allowedStrategies.has(task.strategy.trim().toUpperCase())) {
+      return { ok: false, reason: `unsupported strategy ${task.strategy}; use a declared strategy or supported cognitive-operation alias` }
+    }
+    const conflict = expressionIntentConflict(task as Record<string, unknown>)
+    if (conflict !== undefined) return { ok: false, reason: `task ${taskLabel(task, index)}: ${conflict}` }
   }
   const chapters = asChapters(record.chapters ?? record.tasks ?? record.future_stages ?? record.future_chapters ?? record.stages, version)
   const declared: DecisionKind = asDecision(record.decision)
@@ -378,6 +472,14 @@ export function parseDecision(text: string, version: number): ParsedDecision {
       .map(value => (typeof value === 'string' ? value.trim() : ''))
       .filter(value => value !== '')
     : []
+  const globalStage = asGlobalStage(record.global_stage ?? record.globalStage)
+  const divergenceRaw = record.divergence_review ?? record.divergenceReview
+  const divergenceParsed = asDivergenceReview(divergenceRaw)
+  if (!divergenceParsed.ok) return { ok: false, reason: divergenceParsed.reason }
+  // Optional single-point review request: only an explicit `true` travels;
+  // absent or any other value leaves the contract exactly as before.
+  const requestReviewRaw = record.request_review ?? record.requestReview
+  const requestReview = requestReviewRaw === true ? true : undefined
   const parseCompletion = (candidate: unknown): TaskCompletion | undefined => {
     if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return undefined
     const completionRaw = candidate as Record<string, unknown>
@@ -462,6 +564,9 @@ export function parseDecision(text: string, version: number): ParsedDecision {
       ...reopen === undefined || reopen.issue === '' ? {} : { reopen },
       ...requiredObjectives.length === 0 ? {} : { requiredObjectives },
       ...evidenceRequirement === undefined ? {} : { evidenceRequirement },
+      ...globalStage === undefined ? {} : { globalStage },
+      ...divergenceParsed.review === undefined ? {} : { divergenceReview: divergenceParsed.review },
+      ...requestReview === undefined ? {} : { requestReview },
       ...completion === undefined ? {} : { completion },
       ...completions === undefined || completions.length === 0 ? {} : { completions },
       ...searchRequests.length === 0 ? {} : { searchRequests },

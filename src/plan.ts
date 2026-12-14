@@ -40,6 +40,57 @@ export interface ChapterBlueprint {
  */
 export type CompletionStatus = 'satisfied' | 'missing' | 'error' | 'optional' | 'unavailable'
 
+/** Reader-facing purpose of one task: what this part must give the reader.
+ *
+ * - FINDING: present a new discovery with its basis and relevance.
+ * - ANALYSIS: connect related findings, explain causes/divergences/trade-offs.
+ * - DELIVERY: answer the user's original question with an integrated judgment.
+ *
+ * Optional. When absent the runtime falls back to strategy: FINALIZE implies
+ * DELIVERY, RESEARCH/EXPLORE lean FINDING, everything else defaults ANALYSIS.
+ * A local ANALYSIS never triggers global closure by itself.
+ */
+export type ExpressionIntent = 'FINDING' | 'ANALYSIS' | 'DELIVERY'
+
+/** Which global answer stage M2 proposes to enter. Optional; `closed` is runtime-only. */
+export type GlobalStage = 'research' | 'synthesis' | 'delivery'
+
+/**
+ * One field correction the parser had to make on an untrusted planner task.
+ *
+ * This is observable parser metadata, not plan semantics: it keeps a
+ * mis-filed `direction: "DELIVERY"` from being silently swallowed. The
+ * runtime may surface it through planning feedback; plan comparison ignores it.
+ */
+export interface ChapterNormalizationNote {
+  field: 'direction' | 'expressionIntent'
+  /** Raw value M2 sent, or `(omitted)` when the field was absent. */
+  from: string
+  /** Value actually applied; absent when the bad value was dropped. */
+  to?: string
+  /** Why the correction happened. */
+  reason: 'direction-delivery' | 'illegal-direction' | 'unknown-expression-intent'
+}
+
+/** Disposition of one divergence-review check. */
+export type DivergenceAction = 'EXPAND' | 'COVERED' | 'NO_GAIN' | 'BLOCKED'
+
+/** One reference to an assessed delivered output. */
+export interface DivergenceRef {
+  task_id: string
+  output_revision: number
+}
+
+/** M2's answer to a divergence-review check. Only required on that call. */
+export interface DivergenceReview {
+  action: DivergenceAction
+  candidate: string
+  impact: string
+  basis: string
+  refs?: DivergenceRef[]
+  task_id?: string
+}
+
 /**
  * One explicit web-search request the planner wants the runtime to execute.
  *
@@ -105,6 +156,14 @@ export interface Chapter {
   exclusions?: string[]
   /** The cognitive move this task makes (independent of complexity). */
   direction?: CognitiveDirection
+  /** Reader-facing purpose of this part; optional with strategy-based default. */
+  expressionIntent?: ExpressionIntent
+  /**
+   * Parser-owned record of fields it had to correct (for example a
+   * `direction: "DELIVERY"` misplacement). Absent for a clean reply; never
+   * part of plan identity.
+   */
+  normalization?: ChapterNormalizationNote[]
   /**
    * Phase outcome ids this task is intended to satisfy (e.g. `P4:1a2b3c`).
    * A phase is only done when every declared outcome has a satisfied task that
@@ -160,15 +219,26 @@ const STRATEGIES: readonly StrategyName[] = [
 const STATUSES: readonly ChapterStatus[] = ['COMMITTED', 'TENTATIVE', 'LOCKED', 'RUNNING', 'COMPLETED', 'CANCELLED']
 
 /**
+ * Coerce an untrusted strategy value, keeping "unknown" distinguishable from a
+ * real value. Patch merging needs the strict form: an empty or misspelled
+ * strategy must not overwrite a valid one already stored on the task.
+ * @param value - untrusted value.
+ * @returns a known strategy, or undefined when the value is empty/unknown.
+ */
+export function coerceStrategy(value: unknown): StrategyName | undefined {
+  const upper = typeof value === 'string' ? value.trim().toUpperCase() : ''
+  const aliases: Record<string, StrategyName> = { UNDERSTAND: 'ANALYZE', GATHER: 'RESEARCH', GENERATE: 'EXPLORE', EVALUATE: 'VERIFY', SYNTHESIZE: 'FINALIZE', EXTRACT: 'ANALYZE' }
+  if (aliases[upper] !== undefined) return aliases[upper]
+  return (STRATEGIES as readonly string[]).includes(upper) ? upper as StrategyName : undefined
+}
+
+/**
  * Coerce an untrusted strategy value.
  * @param value - untrusted value.
  * @returns a known strategy, defaulting to ANALYZE.
  */
 export function asStrategy(value: unknown): StrategyName {
-  const upper = typeof value === 'string' ? value.trim().toUpperCase() : ''
-  const aliases: Record<string, StrategyName> = { UNDERSTAND: 'ANALYZE', GATHER: 'RESEARCH', GENERATE: 'EXPLORE', EVALUATE: 'VERIFY', SYNTHESIZE: 'FINALIZE', EXTRACT: 'ANALYZE' }
-  if (aliases[upper] !== undefined) return aliases[upper]
-  return (STRATEGIES as readonly string[]).includes(upper) ? upper as StrategyName : 'ANALYZE'
+  return coerceStrategy(value) ?? 'ANALYZE'
 }
 
 /**
@@ -357,6 +427,17 @@ export interface PlanningDecision {
   requiredObjectives?: string[]
   /** Whether this task needs external evidence (P1, v3.2). */
   evidenceRequirement?: 'none' | 'external' | 'verify'
+  /** M2's proposed global answer stage; optional, `closed` is runtime-only. */
+  globalStage?: GlobalStage
+  /** Answer to a divergence-review check; required only on that call. */
+  divergenceReview?: DivergenceReview
+  /**
+   * Single-point tasks may request the dedicated divergence review through a
+   * plan revision. Optional, defaults to absent: the single-JSON decision
+   * contract is unchanged. Honoured only while the review is idle for the
+   * current goal, at most once per goal.
+   */
+  requestReview?: boolean
 }
 
 const DECISIONS: readonly DecisionKind[] = [
@@ -390,6 +471,131 @@ export function asDecision(value: unknown): DecisionKind {
   const alias = DECISION_ALIASES[upper]
   if (alias !== undefined) return alias
   return 'MODIFY_PLAN'
+}
+
+/**
+ * Coerce an untrusted expression-intent value.
+ * @param value - untrusted value.
+ * @returns the intent, or undefined when absent/unknown (caller applies default).
+ */
+export function asExpressionIntent(value: unknown): ExpressionIntent | undefined {
+  const upper = typeof value === 'string' ? value.trim().toUpperCase() : ''
+  return upper === 'FINDING' || upper === 'ANALYSIS' || upper === 'DELIVERY' ? upper : undefined
+}
+
+/**
+ * Default reader-facing purpose when M2 omits it.
+ * FINALIZE delivers, RESEARCH/EXPLORE discover, everything else analyzes.
+ * A local ANALYSIS never triggers global closure by itself.
+ * @param strategy - the task strategy.
+ * @returns the default intent.
+ */
+export function defaultExpressionIntent(strategy: StrategyName): ExpressionIntent {
+  if (strategy === 'FINALIZE') return 'DELIVERY'
+  if (strategy === 'RESEARCH' || strategy === 'EXPLORE') return 'FINDING'
+  return 'ANALYSIS'
+}
+
+/**
+ * Single entry point for "what must this part give the reader?".
+ *
+ * This is the one resolution prompts and the runtime must share: an explicit
+ * `expression_intent` wins; a FINALIZE direction implies delivery; otherwise
+ * the strategy default applies. In particular a task whose `direction` was
+ * mis-filed as `DELIVERY` has already been repaired into `expressionIntent`
+ * by the parser, so it keeps its delivery duty here instead of falling back to
+ * ANALYSIS.
+ * @param chapter - any task-shaped record (partial updates included).
+ * @returns the resolved per-part expression intent.
+ */
+export function resolvedExpressionIntent(
+  chapter: Pick<Chapter, 'expressionIntent' | 'strategy'> & { direction?: CognitiveDirection },
+): ExpressionIntent {
+  if (chapter.expressionIntent !== undefined) return chapter.expressionIntent
+  if (chapter.direction === 'FINALIZE') return 'DELIVERY'
+  return defaultExpressionIntent(chapter.strategy)
+}
+
+/**
+ * Render parser corrections as planning feedback lines, so a mis-filed field is
+ * repaired visibly instead of being silently swallowed.
+ * @param chapters - parsed tasks, including INSERT tasks.
+ * @returns one line per corrected field; empty when nothing was corrected.
+ */
+export function normalizationNotes(chapters: readonly Chapter[]): string[] {
+  const notes: string[] = []
+  for (const chapter of chapters) {
+    for (const note of chapter.normalization ?? []) {
+      const applied = note.to === undefined ? 'dropped; the previous value is preserved' : `applied ${note.to}`
+      notes.push(`task ${chapter.id}: ${note.field} value "${note.from}" ${note.reason === 'direction-delivery' ? 'is an expression intent, not a direction' : 'was not usable'} -> ${applied}`)
+    }
+  }
+  return notes
+}
+
+/**
+ * Coerce an untrusted global-stage value.
+ * @param value - untrusted value.
+ * @returns the stage, or undefined when absent/unknown.
+ */
+export function asGlobalStage(value: unknown): GlobalStage | undefined {
+  const lower = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return lower === 'research' || lower === 'synthesis' || lower === 'delivery' ? lower : undefined
+}
+
+/**
+ * Coerce an untrusted divergence-review object.
+ * Returns undefined when absent; returns null-marker via failure reason when
+ * present but unusable so the caller can trigger the bounded repair path.
+ * @param value - untrusted value.
+ * @returns the review, undefined when absent, or an error string.
+ */
+export function asDivergenceReview(value: unknown): { ok: true; review?: DivergenceReview } | { ok: false; reason: string } {
+  if (value === undefined || value === null) return { ok: true }
+  if (typeof value !== 'object' || Array.isArray(value)) return { ok: false, reason: 'divergence_review must be an object' }
+  const record = value as Record<string, unknown>
+  const actionRaw = typeof record.action === 'string' ? record.action.trim().toUpperCase() : ''
+  if (actionRaw !== 'EXPAND' && actionRaw !== 'COVERED' && actionRaw !== 'NO_GAIN' && actionRaw !== 'BLOCKED') {
+    return { ok: false, reason: 'divergence_review.action must be EXPAND|COVERED|NO_GAIN|BLOCKED' }
+  }
+  const asText = (entry: unknown): string => (typeof entry === 'string' ? entry.trim() : '')
+  const candidate = asText(record.candidate)
+  const impact = asText(record.impact ?? record.effect)
+  const basis = asText(record.basis ?? record.reason ?? record.evidence)
+  if (candidate === '' || impact === '' || basis === '') {
+    return { ok: false, reason: 'divergence_review needs candidate, impact and basis' }
+  }
+  let refs: DivergenceRef[] | undefined
+  if (record.refs !== undefined) {
+    if (!Array.isArray(record.refs)) return { ok: false, reason: 'divergence_review.refs must be an array' }
+    const cleaned: DivergenceRef[] = []
+    for (const entry of record.refs) {
+      if (entry === null || typeof entry !== 'object') return { ok: false, reason: 'divergence_review.refs entries must be objects' }
+      const ref = entry as Record<string, unknown>
+      const taskId = asText(ref.task_id ?? ref.taskId ?? ref.id)
+      const revisionRaw = ref.output_revision ?? ref.revision ?? ref.outputRevision
+      if (taskId === '' || typeof revisionRaw !== 'number' || !Number.isFinite(revisionRaw)) {
+        return { ok: false, reason: 'divergence_review.refs need task_id and output_revision' }
+      }
+      cleaned.push({ task_id: taskId, output_revision: revisionRaw })
+    }
+    refs = cleaned
+  }
+  const taskId = asText(record.task_id ?? record.taskId)
+  if (actionRaw === 'EXPAND' && taskId === '') {
+    return { ok: false, reason: 'divergence_review EXPAND must bind a real task_id' }
+  }
+  return {
+    ok: true,
+    review: {
+      action: actionRaw,
+      candidate,
+      impact,
+      basis,
+      ...(refs === undefined ? {} : { refs }),
+      ...(taskId === '' ? {} : { task_id: taskId }),
+    },
+  }
 }
 
 /**
@@ -514,6 +720,7 @@ export function contractOf(chapter: Chapter): string {
     chapter.presentationMode ?? null,
     chapter.transitionIntent ?? null,
     chapter.direction ?? null,
+    chapter.expressionIntent ?? null,
     chapter.evidenceIndependent ?? false,
   ])
 }
@@ -533,6 +740,7 @@ export function renderPlan(chapters: readonly Chapter[], activeIndex?: number): 
       chapter.dependencies === undefined || chapter.dependencies.length === 0 ? '' : `needs ${chapter.dependencies.join(',')}`,
       chapter.supplementFor === undefined ? '' : `supplements ${chapter.supplementFor}`,
       chapter.direction === undefined ? '' : `direction ${chapter.direction}`,
+      chapter.expressionIntent === undefined ? '' : `expression ${chapter.expressionIntent}`,
     ].filter(item => item !== '').join('; ')
     return `${index + 1}. [${chapter.id}] ${chapter.title} — ${chapter.status}${mark}${meta === '' ? '' : ` (${meta})`}\n   objective: ${chapter.objective}\n   strategy: ${chapter.strategy}${chapter.outputRevision === undefined ? '' : `; output_revision: ${chapter.outputRevision}`}${chapter.completion === undefined ? '' : `; assessment: ${chapter.completion.status}${chapter.completion.note ? ` (${chapter.completion.note})` : ''}`}`
   }).join('\n')

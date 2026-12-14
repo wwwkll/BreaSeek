@@ -9,6 +9,8 @@ import subprocess
 import shutil
 from pathlib import Path
 
+BOOT_STARTED = time.perf_counter()
+
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.setdefault('MPLCONFIGDIR', str(ROOT.parent / '_logs' / 'mplcache'))
 Path(os.environ['MPLCONFIGDIR']).mkdir(parents=True, exist_ok=True)
@@ -18,9 +20,9 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.colors import LinearSegmentedColormap, ListedColormap
 from matplotlib.text import Text
-from matplotlib.ticker import AutoLocator, MaxNLocator
+from matplotlib.ticker import AutoLocator, MaxNLocator, FixedLocator, FuncFormatter
 import nature_style as S
 import nature_panels as P
 import nature_quadrant as Q
@@ -31,7 +33,7 @@ import scipy.stats
 import sklearn.mixture
 import geopandas
 from sequence import sequence
-from chart_style import typography, wrap_label
+from chart_style import typography, wrap_label, scaled, GROUP_FILLS, STATE_FILLS
 from layout_guard import enforce
 import graph_guard
 import mindmap_draw
@@ -44,17 +46,19 @@ TEXTS = {
            'SE': '标准误', 'CI': '置信区间', 'Estimated': '估算', 'Measured': '实测',
            'Value': '数值', 'X': '横轴', 'Y': '纵轴', 'legend': '图例',
            'illustrative': '数据为示意', 'USD kW': '（美元/千瓦）',
+           'qualitative': '定性分类，不是测量值',
            'n': 'n = ', 'r2': 'R² = ', 'p': 'P < '},
     'en': {'Count': 'Count', 'Total': 'Total', 'Other': 'Other', 'SD': 'SD',
            'SE': 'SE', 'CI': 'CI', 'Estimated': 'Estimated', 'Measured': 'Measured',
            'Value': 'Value', 'X': 'X', 'Y': 'Y', 'legend': 'Legend',
            'illustrative': 'Illustrative data', 'USD kW': '(USD kW$^{-1}$)',
+           'qualitative': 'Qualitative categories, not measurements',
            'n': 'n = ', 'r2': 'R² = ', 'p': 'P < '},
 }
 CMAP = LinearSegmentedColormap.from_list('nature_sequence', ['white', S.ACADEMIC[3]])
 DIVERGING = S.diverging_cmap()
-def setup(lang, aspect=.62):
-    fonts = typography(lang)
+def setup(lang, aspect=.62, fonts=None):
+    fonts = fonts or typography(lang)
     spec = S.panel(placed_mm=180, aspect=aspect, body_pt=fonts.body)
     S.apply_style(spec, body=fonts.body, tick=fonts.tick, label=fonts.body)
     font = fonts.font
@@ -81,8 +85,24 @@ def categories(d, key='values'):
     return values
 
 
-def graph_png(kind, data, lang):
-    fonts = typography(lang)
+def _ordered_nodes(data, layout):
+    """Apply the revision's ordering hint; coordinates stay engine-owned."""
+    order = layout.get('node_order') if isinstance(layout, dict) else None
+    if not order or not isinstance(order, list):
+        return data
+    rank = {str(value): index for index, value in enumerate(order)}
+    nodes = data.get('nodes')
+    if not isinstance(nodes, list):
+        return data
+    ordered = dict(data)
+    ordered['nodes'] = sorted(nodes, key=lambda node: rank.get(str(node.get('id')), len(rank)))
+    return ordered
+
+
+def graph_png(kind, data, lang, layout=None, fonts=None):
+    fonts = fonts or typography(lang)
+    layout = layout or {}
+    data = _ordered_nodes(data, layout)
     if kind == 'mindmap':
         # Graphviz pins every edge leaving a node to one port point, so
         # sibling branches overlap near their parent; mindmaps are laid out
@@ -90,13 +110,13 @@ def graph_png(kind, data, lang):
         png = mindmap_draw.render_png(data, fonts)
         report = {'engine': 'matplotlib-tidy-tree', 'rounds': 1, 'actions': [], 'residual': []}
     else:
-        png, report = _dot_png(kind, data, fonts)
+        png, report = _dot_png(kind, data, fonts, layout)
     if not png.startswith(b'\x89PNG\r\n\x1a\n'):
         raise ValueError('Graphviz: renderer did not return a PNG')
     return plt.imread(io.BytesIO(png), format='png'), report
 
 
-def _dot_png(kind, data, fonts):
+def _dot_png(kind, data, fonts, layout=None):
     candidates = [os.environ.get('BREASEEK_DOT'),
                   str(Path(os.environ.get('LOCALAPPDATA', '')) / 'BreaSeek/graphviz/bin/dot.exe'),
                   str(ROOT.parent / '_logs/gv/graphviz/bin/dot.exe')]
@@ -114,18 +134,154 @@ def _dot_png(kind, data, fonts):
             raise ValueError('Graphviz: ' + result.stderr.decode('utf-8', 'replace')[:500])
         return result.stdout
 
-    return graph_guard.enforce_graph(kind, data, fonts, runner)
+    layout = layout or {}
+    spacing = float(layout.get('spacing') or 1.0)
+    wrap = int(layout['wrap']) if layout.get('wrap') else None
+    original = None
+    if abs(spacing - 1.0) > 1e-6 or wrap is not None:
+        # graph_guard owns the dot source; scale its spacing and label wrap from
+        # here so the revision contract stays in the renderer without changing
+        # the audit/repair ladder itself.
+        original = graph_guard.build_dot
+
+        def patched(kind, data, fonts, node_cols, edge_cols, edge_fs, nodesep, ranksep):
+            columns = wrap or node_cols
+            return original(kind, data, fonts, columns,
+                            max(4, columns - 4) if wrap is not None else edge_cols,
+                            edge_fs, nodesep * spacing, ranksep * spacing)
+
+        graph_guard.build_dot = patched
+    try:
+        return graph_guard.enforce_graph(kind, data, fonts, runner)
+    finally:
+        if original is not None:
+            graph_guard.build_dot = original
+
+
+def graph_legend(fig, data, fonts, lang):
+    """Program-positioned legend for grouped diagrams; returns reserved height."""
+    entries = data.get('legend')
+    if not isinstance(entries, list) or not entries:
+        return 0.0
+    texts = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        label = str(entry.get('label', '')).strip()
+        group = str(entry.get('group', '')).strip()
+        if not label:
+            continue
+        texts.append(f'{group}：{label}' if group else label)
+    if not texts:
+        return 0.0
+    heading = '分组说明：' if lang == 'zh' else 'Groups: '
+    line = wrap_label(heading + '；'.join(texts),
+                      max(40, int(fig.get_figwidth() * 72 / fonts.note * 1.55)))
+    height = (line.count('\n') + 1) * fonts.note * 1.6 / (72 * fig.get_figheight())
+    height = min(.32, height)
+    fig.text(.06, .012, line, fontsize=fonts.note, color=S.GREY['text'], va='bottom')
+    return height
+
+
+def qualitative_heatmap(fig, ax, d, fonts, spec):
+    """Discrete state grid: category labels, no continuous value scale."""
+    matrix = np.asarray(d['matrix'])
+    labels = d['labels']
+    states = d['states']
+    if matrix.shape != (len(labels), len(labels)):
+        raise ValueError('heatmap requires square matrix matching labels')
+    if not np.issubdtype(matrix.dtype, np.number) or not np.isfinite(matrix.astype(float)).all():
+        raise ValueError('qualitative heatmap matrix must contain state indices')
+    if not np.all(matrix == np.round(matrix)):
+        raise ValueError('qualitative heatmap matrix indices must be integers')
+    if matrix.min() < 0 or matrix.max() >= len(states):
+        raise ValueError('qualitative heatmap index is outside the states list')
+    colors = [STATE_FILLS[index % len(STATE_FILLS)] for index in range(len(states))]
+    image = ax.imshow(matrix.astype(float), cmap=ListedColormap(colors),
+                      vmin=-.5, vmax=len(states) - .5)
+    ax.set_xticks(range(len(labels)), labels)
+    ax.set_yticks(range(len(labels)), labels)
+    ax.tick_params(length=0)
+    columns = max(4, int(9 / max(1, len(states)) + 2))
+    for row in range(matrix.shape[0]):
+        for column in range(matrix.shape[1]):
+            ax.text(column, row, wrap_label(str(states[int(matrix[row, column])]), columns),
+                    ha='center', va='center', fontsize=fonts.tick)
+    state_labels = [wrap_label(str(state), 10) for state in states]
+    bar = fig.colorbar(image, ax=ax, ticks=list(range(len(states))))
+    bar.ax.set_yticklabels(state_labels)
+    bar.ax.tick_params(labelsize=fonts.note)
+    # The generic colorbar tick thinning below would replace state names with
+    # 0..N-1 numbers; keep the labels and the discrete positions explicitly.
+    bar.ax._breaseek_state_ticks = list(range(len(states)))
+    bar.ax._breaseek_state_labels = state_labels
+    return SPEC_QUALITATIVE_NOTE
+
+
+SPEC_QUALITATIVE_NOTE = 'qualitative'
+
+
+def qualitative_quadrant(ax, d, fonts, spec):
+    """Place labelled items into named regions; no invented coordinates."""
+    items = d['items']
+    names = d['names']
+    if len(set(names)) != 4:
+        raise ValueError('quadrant names must be unique')
+    for item in items:
+        if not isinstance(item.get('label'), str) or item['label'].strip() == '':
+            raise ValueError('each quadrant item needs a label')
+        if not isinstance(item.get('quadrant'), int) or not 0 <= item['quadrant'] <= 3:
+            raise ValueError('each quadrant item needs quadrant 0–3')
+    regions = {0: (0.02, 0.55, 0.48, 0.43), 1: (0.52, 0.55, 0.46, 0.43),
+               2: (0.02, 0.03, 0.48, 0.42), 3: (0.52, 0.03, 0.46, 0.42)}
+    fills = list(S.REGION_FILL.values())
+    for index, (left, bottom, width, height) in regions.items():
+        ax.add_patch(plt.Rectangle((left, bottom), width, height, transform=ax.transAxes,
+                                   facecolor=fills[index % len(fills)], edgecolor='none', zorder=0))
+    ax.axvline(0.5, color=S.GREY['dark'], lw=.8, linestyle='--', zorder=2)
+    ax.axhline(0.5, color=S.GREY['dark'], lw=.8, linestyle='--', zorder=2)
+    corners = [(0.015, 0.985, 'left', 'top'), (0.985, 0.985, 'right', 'top'),
+               (0.015, 0.015, 'left', 'bottom'), (0.985, 0.015, 'right', 'bottom')]
+    for name, (x, y, ha, va) in zip(names, corners):
+        ax.text(x, y, wrap_label(name, 18), transform=ax.transAxes, ha=ha, va=va,
+                fontsize=fonts.tick, color=S.GREY['text'])
+    for index, (left, bottom, width, height) in regions.items():
+        members = [item['label'] for item in items if item['quadrant'] == index]
+        if not members:
+            continue
+        columns = 1 if len(members) <= 3 else 2
+        rows = int(np.ceil(len(members) / columns))
+        for order, label in enumerate(members):
+            column = order % columns
+            row = order // columns
+            x = left + width * ((column + .5) / columns)
+            y = bottom + height * (1 - (row + .78) / max(1, rows))
+            ax.text(x, y, wrap_label(label, max(6, int(width * 46 / columns))),
+                    transform=ax.transAxes, ha='center', va='center', fontsize=fonts.tick)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.set_xticks([]); ax.set_yticks([])
+    ax.set_xlabel(spec.get('xlabel', TEXTS[spec.get('lang', 'zh')]['X']), fontsize=fonts.body)
+    ax.set_ylabel(spec.get('ylabel', TEXTS[spec.get('lang', 'zh')]['Y']), fontsize=fonts.body)
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+        spine.set_color(S.GREY['line'])
+    return SPEC_QUALITATIVE_NOTE
 
 
 def render(spec, output):
     started = time.perf_counter()
     kind, d = spec['type'], spec['data']
     lang = spec.get('lang', 'zh')
-    fonts = typography(lang)
+    layout = spec.get('layout') if isinstance(spec.get('layout'), dict) else {}
+    fonts = scaled(typography(lang), layout.get('font_scale'), layout.get('title_scale'),
+                   layout.get('note_scale'), layout.get('wrap'))
     texts = TEXTS[lang]
     graph_report = None
+    legend_space = 0.0
     aspect = max(.62, min(2.5, .18 * (len(d.get('messages', [])) + 2))) if kind == 'sequence' else .62
-    p = setup(lang, aspect)
+    p = setup(lang, aspect, fonts)
+    setup_ms = round((time.perf_counter() - started) * 1000, 1)
     note = ''
     fig = None
     try:
@@ -162,7 +318,7 @@ def render(spec, output):
         else:
             fig, ax = plt.subplots(figsize=p.figsize)
             if kind in ('flow', 'decision', 'architecture', 'state_machine', 'dependency', 'tree', 'mindmap'):
-                img, graph_report = graph_png(kind, d, lang)
+                img, graph_report = graph_png(kind, d, lang, layout, fonts)
                 # Canvas aspect follows the layout; avoid large blank bands.
                 # Cap the canvas so the published image stays below the ~4096 px
                 # preview limit of the host: a long LR decision chain laid out by
@@ -172,8 +328,9 @@ def render(spec, output):
                 fig.set_size_inches(max(3.5, min(img.shape[1] / 160 + .6, MAX_IN)),
                                     max(2.5, min(img.shape[0] / 160 + 1, MAX_IN)))
                 ax.imshow(img); ax.axis('off')
+                legend_space = graph_legend(fig, d, fonts, lang)
             elif kind == 'sequence':
-                sequence(ax, d, lang=lang)
+                sequence(ax, d, lang=lang, layout=layout, fonts=fonts)
             elif kind in ('bar', 'barh', 'waterfall', 'pie', 'donut'):
                 v = categories(d)
                 if kind in ('pie', 'donut'):
@@ -230,17 +387,53 @@ def render(spec, output):
                     if len(line.get_xdata()) == 2 and np.all(np.asarray(line.get_xdata()) == d.get('reference', 0)):
                         line.set_linestyle('--'); line.set_color(S.COLOR_BASELINE)
             elif kind == 'heatmap':
-                m = np.asarray(d['matrix'], dtype=float)
-                if m.shape != (len(d['labels']), len(d['labels'])):
-                    raise ValueError('heatmap requires square matrix matching labels')
-                mark = P.matrix_panel(ax, m, labels=d['labels'], spec=p, cmap=DIVERGING, annotate=True)
-                fig.colorbar(mark, ax=ax, label=spec.get('ylabel', texts['Value']))
+                if isinstance(d.get('states'), list):
+                    note = qualitative_heatmap(fig, ax, d, fonts, spec)
+                else:
+                    m = np.asarray(d['matrix'], dtype=float)
+                    if m.shape != (len(d['labels']), len(d['labels'])):
+                        raise ValueError('heatmap requires square matrix matching labels')
+                    mark = P.matrix_panel(ax, m, labels=d['labels'], spec=p, cmap=DIVERGING, annotate=True)
+                    fig.colorbar(mark, ax=ax, label=spec.get('ylabel', texts['Value']))
             elif kind == 'gantt':
+                stages = d.get('stages') if isinstance(d.get('stages'), list) else []
+                milestones = d.get('milestones') if isinstance(d.get('milestones'), list) else []
+                for stage in stages:
+                    if stage['end'] < stage['start']:
+                        raise ValueError('stage end precedes stage start')
+                    ax.axvspan(stage['start'], stage['end'], color=S.GREY['fill'], alpha=.55, zorder=0)
+                    ax.text((stage['start'] + stage['end']) / 2, 1.015, wrap_label(stage['label'], 16),
+                            transform=ax.get_xaxis_transform(), ha='center', va='bottom',
+                            fontsize=fonts.note, color=S.GREY['text'], clip_on=False)
                 for i, task in enumerate(d['tasks']):
                     if task['end'] < task['start']:
                         raise ValueError('task end precedes start')
-                    ax.barh(i, task['end'] - task['start'], left=task['start'], color=S.ACADEMIC[i % 6])
-                ax.set_yticks(range(len(d['tasks'])), [t['label'] for t in d['tasks']]); ax.invert_yaxis()
+                    ax.barh(i, task['end'] - task['start'], left=task['start'], color=S.ACADEMIC[i % 6],
+                            zorder=2)
+                for milestone in milestones:
+                    ax.plot([milestone['at']], [-0.85], marker='D', markersize=5,
+                            color=S.COLOR_BASELINE, zorder=3, clip_on=False)
+                    ax.text(milestone['at'], -1.0, wrap_label(milestone['label'], 14),
+                            ha='center', va='bottom', fontsize=fonts.note,
+                            color=S.GREY['text'], clip_on=False)
+                ax.set_yticks(range(len(d['tasks'])), [t['label'] for t in d['tasks']])
+                # Milestones can sit past the last task end; include every
+                # boundary in the horizontal span so no marker is clipped.
+                marks = [t['start'] for t in d['tasks']] + [t['end'] for t in d['tasks']]
+                marks += [s['start'] for s in stages] + [s['end'] for s in stages]
+                marks += [m['at'] for m in milestones]
+                if marks:
+                    low, high = min(marks), max(marks)
+                    margin = (high - low) * .04 or 1.0
+                    ax.set_xlim(low - margin, high + margin)
+                if milestones:
+                    ax.set_ylim(-1.55, len(d['tasks']) - .5)
+                ax.invert_yaxis()
+                # Year/quarter notation turns into 2026.x values; show them
+                # literally instead of switching to "+2.026e3" offset text.
+                ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _pos: f'{value:g}'))
+            elif kind == 'quadrant' and isinstance(d.get('items'), list):
+                note = qualitative_quadrant(ax, d, fonts, spec)
             elif kind == 'small_multiples':
                 fig.delaxes(ax)
                 columns = d.get('columns', 2)
@@ -332,13 +525,20 @@ def render(spec, output):
             footer = (footer + ' · ' if footer else '') + texts['illustrative']
         if kind == 'fit':
             footer = (footer + ' · ' if footer else '') + note
+        if note == SPEC_QUALITATIVE_NOTE:
+            footer = (footer + ' · ' if footer else '') + texts['qualitative']
         if footer:
             footer = wrap_label(footer, min(90, max(24, int(fig.get_figwidth() * 72 / fonts.note * 1.65))))
-            fig.text(.06, .01, footer, fontsize=fonts.note, color=S.GREY['text'])
+            fig.text(.06, .01 if legend_space == 0 else .01 + legend_space,
+                     footer, fontsize=fonts.note, color=S.GREY['text'])
         # Large labels need fewer numeric ticks, especially on short colorbars.
         for axes in fig.axes:
             colorbar = getattr(axes, '_colorbar', None)
             if colorbar is not None:
+                if getattr(axes, '_breaseek_state_labels', None):
+                    axes.yaxis.set_major_locator(FixedLocator(axes._breaseek_state_ticks))
+                    axes.set_yticklabels(axes._breaseek_state_labels)
+                    continue
                 colorbar.locator = MaxNLocator(nbins=4, min_n_ticks=3)
                 colorbar.update_ticks()
                 continue
@@ -363,14 +563,18 @@ def render(spec, output):
             artist.set_fontsize(min((fonts.note, fonts.tick, fonts.body, fonts.title), key=lambda v: abs(size-v)))
             artist.set_fontweight('bold')
         footer_space = min(.35, (footer.count('\n') + 1) * fonts.note * 1.6 / (72 * fig.get_figheight())) if footer else 0
-        rect = (0, footer_space, 1, 1)
+        draw_ms = round((time.perf_counter() - started) * 1000 - setup_ms, 1)
+        rect = (0, min(.7, footer_space + legend_space), 1, 1)
         fig.tight_layout(rect=rect)
         layout = graph_report if graph_report is not None else enforce(fig, kind, d, fonts, rect=rect)
+        save_started = time.perf_counter()
         fig.savefig(output, dpi=150, bbox_inches='tight', facecolor='white')
+        save_ms = round((time.perf_counter() - save_started) * 1000, 1)
         if Path(output).read_bytes()[:8] != b'\x89PNG\r\n\x1a\n':
             raise ValueError('renderer produced invalid PNG')
         return {'path': str(Path(output).resolve()).replace('\\', '/'),
                 'elapsed_ms': round((time.perf_counter() - started) * 1000, 1), 'note': note,
+                'phases': {'setup_ms': setup_ms, 'draw_ms': draw_ms, 'save_ms': save_ms},
                 'layout': layout}
     finally:
         plt.close('all')
@@ -385,7 +589,16 @@ def warmup():
 
 
 if __name__ == '__main__':
+    warmup_started = time.perf_counter()
     warmup()
+    warmup_ms = round((time.perf_counter() - warmup_started) * 1000, 1)
+    import_ms = round((warmup_started - BOOT_STARTED) * 1000, 1)
+    boot_ms = round((time.perf_counter() - BOOT_STARTED) * 1000, 1)
+    # The ready handshake lets the Host observe interpreter/import startup,
+    # font warmup and the first real render separately instead of blaming one
+    # number for the whole wait.
+    print(json.dumps({'ready': True, 'boot_ms': boot_ms, 'import_ms': import_ms,
+                      'warmup_ms': warmup_ms}), flush=True)
     if '--prewarm-maps' in sys.argv:
         import tempfile
         with tempfile.TemporaryDirectory() as directory:

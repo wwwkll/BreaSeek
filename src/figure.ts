@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import { basename, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { VisualDraftStore, guideSeen, gateable } from './visual-draft.ts'
+import type { VisualDraft, VisualSource } from './visual-draft.ts'
 
 /** Result of one figure save. */
 export interface FigureSave {
@@ -68,7 +69,209 @@ export function checkSvg(input: unknown): { svg: string; width: number; height: 
   return { svg, width, height }
 }
 
-/** Turn a title into a filesystem-safe slug. */
+/** Every element id in the document, in order; these are the editable targets. */
+export function svgTargets(input: unknown): string[] {
+  const svg = normalizeSvg(input)
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pattern = /\bid\s*=\s*"([^"]+)"/gu
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(svg)) !== null) {
+    const id = match[1].trim()
+    if (id === '' || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+function escapeXml(text: string): string {
+  return text.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;')
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+interface SvgElement {
+  tag: string
+  start: number
+  openEnd: number
+  closeStart: number
+  selfClosing: boolean
+}
+
+/** Locate one element by id without an XML parser (the source stays ours). */
+function findElement(svg: string, id: string): SvgElement | undefined {
+  const marker = /\bid\s*=\s*"([^"]+)"/gu
+  let match: RegExpExecArray | null
+  while ((match = marker.exec(svg)) !== null) {
+    if (match[1].trim() !== id) continue
+    const tagStart = svg.lastIndexOf('<', match.index)
+    if (tagStart < 0) return undefined
+    const head = /^<([A-Za-z][\w:.-]*)/u.exec(svg.slice(tagStart, match.index))
+    if (head === null) return undefined
+    const openEnd = svg.indexOf('>', match.index)
+    if (openEnd < 0) return undefined
+    const selfClosing = svg[openEnd - 1] === '/'
+    if (selfClosing) return { tag: head[1], start: tagStart, openEnd, closeStart: openEnd, selfClosing }
+    const closeStart = svg.indexOf(`</${head[1]}>`, openEnd)
+    if (closeStart < 0) return undefined
+    return { tag: head[1], start: tagStart, openEnd, closeStart, selfClosing }
+  }
+  return undefined
+}
+
+const SVG_UNSUPPORTED_SIZE_OPS = new Set(['set_spacing', 'set_wrap', 'set_legend'])
+
+/**
+ * Apply restricted revisions to a copy of one checked SVG.
+ *
+ * Only the text content, font size and whole-element translation of an element
+ * that carries an explicit `id` are accepted. Anything else (new elements,
+ * source replacement, scripts, paths, files) is rejected: the model never
+ * authors new SVG through a revision.
+ */
+export function applySvgChanges(
+  input: unknown,
+  changes: unknown,
+): { svg: string; targets: string[]; changed: boolean; applied: string[] } {
+  if (!Array.isArray(changes) || changes.length === 0) throw new Error('changes 至少需要一项修订操作')
+  if (changes.length > 20) throw new Error('changes 一次最多 20 项修订操作')
+  const before = normalizeSvg(input)
+  let svg = before
+  const problems: string[] = []
+  const applied: string[] = []
+  const known = svgTargets(before)
+  const available = known.length === 0
+    ? '这张 SVG 没有带 id 的元素，无法局部修订；请重新生成并在需要修改的元素上写 id'
+    : `可修订 id：${known.slice(0, 16).join('、')}${known.length > 16 ? `…（共 ${known.length} 个）` : ''}`
+  const locate = (target: string): SvgElement | undefined => findElement(svg, target)
+
+  const setText = (target: string, text: string): string | undefined => {
+    const element = locate(target)
+    if (element === undefined) return `找不到 id="${target}" 的元素；${available}`
+    if (element.selfClosing) return `id="${target}" 是自闭合元素，不能改文本`
+    const inner = svg.slice(element.openEnd + 1, element.closeStart)
+    if (inner.includes('<')) return `id="${target}" 内含子元素，不能直接改文本；请改整个分组的子元素或重画`
+    svg = svg.slice(0, element.openEnd + 1) + escapeXml(text) + svg.slice(element.closeStart)
+    return undefined
+  }
+
+  const setTextSize = (target: string, scale: number): string | undefined => {
+    const element = locate(target)
+    if (element === undefined) return `找不到 id="${target}" 的元素；${available}`
+    const open = svg.slice(element.start, element.openEnd + 1)
+    const attribute = /font-size\s*=\s*"([\d.]+)(?:px)?"/u.exec(open)
+    const styled = /font-size\s*:\s*([\d.]+)(?:px)?/u.exec(open)
+    const current = attribute !== null ? Number(attribute[1]) : styled !== null ? Number(styled[1]) : 16
+    const next = Math.round(current * scale * 10) / 10
+    if (!(next >= 4) || next > 200) return `id="${target}" 的字号 ${next}px 超出 4–200 的范围`
+    let replaced: string
+    if (attribute !== null) replaced = open.replace(/font-size\s*=\s*"[\d.]+(?:px)?"/u, `font-size="${next}"`)
+    else if (styled !== null) replaced = open.replace(/font-size\s*:\s*[\d.]+(?:px)?/u, `font-size:${next}px`)
+    else replaced = open.replace(/\s*\/?>$/u, (tail) => ` font-size="${next}"${tail}`)
+    svg = svg.slice(0, element.start) + replaced + svg.slice(element.openEnd + 1)
+    return undefined
+  }
+
+  const moveElement = (target: string, dx: number, dy: number): string | undefined => {
+    if (dx === 0 && dy === 0) return `${target}: dx/dy 不能同时为 0`
+    const element = locate(target)
+    if (element === undefined) return `找不到 id="${target}" 的元素；${available}`
+    const open = svg.slice(element.start, element.openEnd + 1)
+    const transform = /transform\s*=\s*"([^"]*)"/u.exec(open)
+    const shift = `translate(${dx} ${dy})`
+    const replaced = transform !== null
+      ? open.replace(/transform\s*=\s*"([^"]*)"/u, (_all, value: string) => `transform="${shift} ${value}"`)
+      : open.replace(/\s*\/?>$/u, (tail) => ` transform="${shift}"${tail}`)
+    svg = svg.slice(0, element.start) + replaced + svg.slice(element.openEnd + 1)
+    return undefined
+  }
+
+  for (const [index, change] of changes.entries()) {
+    const where = `changes[${index}]`
+    if (!change || typeof change !== 'object' || Array.isArray(change)) { problems.push(`${where}: 必须是对象`); continue }
+    const op = (change as any).op
+    if (typeof op !== 'string') { problems.push(`${where}.op: 缺少操作名`); continue }
+    if (SVG_UNSUPPORTED_SIZE_OPS.has(op)) {
+      problems.push(`${where}.op: 自由示意图不支持 ${op}；只支持 set_title / set_text / set_text_size / move_node`)
+      continue
+    }
+    if (op === 'set_title' || op === 'set_text') {
+      const text = (change as any).text
+      let target = typeof (change as any).target === 'string' ? (change as any).target.trim() : ''
+      if (op === 'set_title' && target === '') {
+        if (known.includes('title')) target = 'title'
+        else { problems.push(`${where}: set_title 需要 target，或在 SVG 中给标题元素写 id="title"`); continue }
+      }
+      if (target === '') { problems.push(`${where}.target: 需要元素 id`); continue }
+      if (typeof text !== 'string' || text.trim() === '' || text.length > 200) { problems.push(`${where}.text: 需要 1–200 个字符`); continue }
+      const problem = setText(target, text)
+      if (problem !== undefined) problems.push(`${where}: ${problem}`)
+      else applied.push(op)
+      continue
+    }
+    if (op === 'set_text_size') {
+      const scale = Number((change as any).scale)
+      if (!Number.isFinite(scale) || scale < 0.75 || scale > 1.6) { problems.push(`${where}.scale: 需要在 0.75–1.6 之间`); continue }
+      const target = typeof (change as any).target === 'string' ? (change as any).target.trim() : ''
+      if (target === '') { problems.push(`${where}.target: 自由示意图需要明确的元素 id`); continue }
+      const problem = setTextSize(target, scale)
+      if (problem !== undefined) problems.push(`${where}: ${problem}`)
+      else applied.push(op)
+      continue
+    }
+    if (op === 'move_node') {
+      const target = typeof (change as any).target === 'string' ? (change as any).target.trim() : ''
+      if (target === '') { problems.push(`${where}.target: 需要元素 id`); continue }
+      const dx = Number((change as any).dx ?? 0); const dy = Number((change as any).dy ?? 0)
+      if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.abs(dx) > 600 || Math.abs(dy) > 600) {
+        problems.push(`${where}: dx/dy 需要有限数值（±600 以内）`)
+        continue
+      }
+      const problem = moveElement(target, dx, dy)
+      if (problem !== undefined) problems.push(`${where}: ${problem}`)
+      else applied.push(op)
+      continue
+    }
+    problems.push(`${where}.op: 不支持 ${op}；自由示意图可用 set_title / set_text / set_text_size / move_node`)
+  }
+  if (problems.length > 0) {
+    throw new Error(`修订参数有 ${problems.length} 处问题：${problems.slice(0, 12).join('；')}${problems.length > 12 ? `；另有 ${problems.length - 12} 处` : ''}`)
+  }
+  checkSvg(svg)
+  return { svg, targets: svgTargets(svg), changed: svg !== before, applied }
+}
+
+/**
+ * Re-render a revised SVG on a new file, save it as a durable attachment and
+ * return the new draft value. The previous file stays untouched until the
+ * caller commits the new draft.
+ */
+export async function reviseFigureSource(
+  directory: string,
+  source: VisualSource,
+  nextSvg: string,
+  attachments: any,
+): Promise<VisualDraft> {
+  const checked = checkSvg(nextSvg)
+  const saved = saveFigure(directory, source.name, checked.svg, source.title)
+  if (typeof attachments?.saveImage !== 'function') throw new FigureError('当前会话没有附件服务，无法把示意图贴进对话')
+  const ref = await attachments.saveImage({ data: readFileSync(saved.path), mediaType: 'image/png', name: basename(saved.path) })
+  return {
+    chart_id: saved.id,
+    image: {
+      attachmentId: ref.attachmentId,
+      mediaType: ref.mediaType,
+      bytes: ref.bytes,
+      width: ref.width,
+      height: ref.height,
+    },
+  }
+}
+
+
 export function slugOf(name: unknown, now = Date.now()): string {
   const raw = typeof name === 'string' ? name.trim() : ''
   const slug = raw.toLowerCase().replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 48)
@@ -225,7 +428,8 @@ const RASTERIZER_MISSING = 'no Chromium-based browser found for PNG conversion; 
 /** Model-facing description: selection + mandatory first-use guide. */
 export const FIGURE_TOOL_DESCRIPTION = 'Deliver a qualitative schematic that draw_chart cannot express: mechanism diagrams, spatial forms, conceptual relationships and other free-form qualitative visuals. Use draw_chart for statistics, maps, flowcharts, architecture, states and sequences; never hand-write their coordinates or data graphics. '
   + 'Before the first svg_figure call in a session, call svg_figure_guide for the SVG contract and visual rules. '
-  + 'The tool returns the rendered image for review; the review and publish flow is identical to draw_chart: publish_chart() to publish, or call svg_figure again to redraw. Do not paste SVG source, paths or Markdown image lines into the answer.'
+  + 'Put `id` attributes on any element you may want to revise later (e.g. id="title", id="node-review"). '
+  + 'The tool returns the rendered image for review; the review and publish flow is identical to draw_chart: publish_chart() to publish, revise_chart to fix one labelled element (text, font size, whole-element translate), or call svg_figure again to redraw. Give a supported judgment in the answer before drawing when it does not need the figure; do not write "as shown above" before the figure is published. Do not paste SVG source, paths or Markdown image lines into the answer.'
 
 /** Detailed SVG figure guide, loaded on demand like draw_chart_guide. */
 export const SVG_FIGURE_GUIDE = `# 自由示意图指南
@@ -249,11 +453,14 @@ export const SVG_FIGURE_GUIDE = `# 自由示意图指南
 - 用 \`text\`、\`path\`、\`rect\`、\`circle\` 等原生 SVG 元素表达；颜色、箭头和分组要服务于信息关系，不做纯装饰。
 - 中英文、字号和标题风格应与当前回答一致；关键结论必须与正文一致，不要为了画面虚构数据或因果。
 - 可以传 \`name\`（短英文文件名）和 \`title\`（聊天中的替代文字）。
+- **给可能被局部修订的元素写 \`id\`**（标题写 id="title"，节点写 id="node-review"，分组写 id="group-人工" 等）。修订只能按 id 定位；没有 id 的元素不能改。
 
 ## 3. 交付与审查
 
 - 工具会把示意图渲染成图片并直接返回给你；先看这张图。
-- 满意就调用 \`publish_chart()\`（不传参数）发布；不满意、画错或与正文不一致，就立即重新调用 \`svg_figure\` 重画。
+- 满意就调用 \`publish_chart()\`（不传参数）发布；只想改一处文字、字号或整体位置时，用 \`revise_chart\` 传回草稿标识、版本和 \`changes\`（如 \`{"op":"set_text","target":"node-review","text":"复核"}\`、\`{"op":"move_node","target":"node-review","dx":12,"dy":0}\`）；画错或结构不合适再重新调用 \`svg_figure\` 重画。
+- 修订只允许对带 id 的元素做受限文本、字号（相对 scale 0.75–1.6）和整体位移（±600px），不能新增元素、脚本、路径或替换源码；失败会保留原稿。
+- 已发布的图不能再修订。可以先在正文给出有依据的判断，到需要图解释时再画；图还没成功发布前不要写“上图”“如图所示”。
 - 不能只写文字放弃，不能写 SVG 源码、绝对路径或 Markdown 图片行代替发布。本地文件名在对话里无法解析，只会显示「图片无法预览」；图片的位置由 publish_chart 的调用时机决定。
 - 如果工具拒绝，按错误修正 SVG 后重试；不要无限重试，也不要跳过图形直接交付源码。`
 
@@ -277,9 +484,24 @@ const SVG_FIGURE_OUTPUT_SCHEMA = {
   properties: {
     chart_id: { type: 'string' },
     image: FIGURE_IMAGE_SCHEMA,
+    draft_id: { type: 'string' },
+    revision: { type: 'integer' },
+    targets: { type: 'array', items: { type: 'string' } },
+    reused: { type: 'boolean' },
   },
   required: ['chart_id'],
 }
+
+/** One-line hint of the SVG ids the model can revise. */
+function svgTargetHint(targets: string[] | undefined): string {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return '这张 SVG 没有带 id 的元素，因此不能局部修订；下次请在需要修改的元素上写 id。'
+  }
+  const shown = targets.slice(0, 16)
+  return `可修订 id：${shown.join('、')}${targets.length > shown.length ? ` 等（共 ${targets.length} 个）` : ''}。`
+}
+
+const SVG_DRAFT_TEXT = '待审示意图已生成（草稿 {id}，版本 {rev}）。{targets}请直接查看这张图：满意就调用 publish_chart（不传参数）发布；只想改带 id 元素的文字、字号或整体位置时，用 revise_chart 传回 draft_id 与 base_revision；结构不合适再重新调用 svg_figure 重画。如果判断图画错了或不适合当前段落，必须立即修正或重画，不能只写文字结束。发布后图片以附件形式贴在 publish_chart 的调用位置；不要写 SVG 源码、图片路径或 Markdown 图片行——本地文件名在对话里无法解析，用户只会看到「图片无法预览」。'
 
 /**
  * Register the free-form figure tool and its on-demand guide. It shares the
@@ -315,7 +537,10 @@ export function registerSvgFigureTool(ctx: any, drafts: VisualDraftStore, direct
       render: (_args: unknown, value: any) => [
         {
           type: 'text',
-          text: '待审示意图已生成。请直接查看这张图：满意就调用 publish_chart（不传参数）发布；不满意就重新调用 svg_figure 重画。如果判断图画错了或不适合当前段落，必须立即重画，不能只写文字结束。发布后图片以附件形式贴在 publish_chart 的调用位置；不要写 SVG 源码、图片路径或 Markdown 图片行——本地文件名在对话里无法解析，用户只会看到「图片无法预览」。',
+          text: SVG_DRAFT_TEXT
+            .replace('{id}', String(value?.draft_id ?? ''))
+            .replace('{rev}', String(value?.revision ?? 1))
+            .replace('{targets}', svgTargetHint(value?.targets)),
         },
         ...value.image === undefined ? [] : [{ type: 'image', attachment: value.image }],
       ],
@@ -324,9 +549,9 @@ export function registerSvgFigureTool(ctx: any, drafts: VisualDraftStore, direct
       if (gateable(exec?.agent) && !guideSeen(exec.agent).has('svg:guide')) {
         throw new Error('尚未取得自由示意图指南，本次调用被拒绝。先调用 svg_figure_guide 获取 SVG 契约、适用场景与审查/发布规则，再调用 svg_figure。')
       }
-      drafts.delete(exec)
       try {
-        const saved = saveFigure(directory, args?.name, args?.svg, args?.title)
+        const checked = checkSvg(args?.svg)
+        const saved = saveFigure(directory, args?.name, checked.svg, args?.title)
         const attachments = ctx.get?.('attachments')
         if (typeof attachments?.saveImage !== 'function') throw new Error('当前会话没有附件服务，无法把示意图贴进对话')
         const ref = await attachments.saveImage({
@@ -334,7 +559,7 @@ export function registerSvgFigureTool(ctx: any, drafts: VisualDraftStore, direct
           mediaType: 'image/png',
           name: basename(saved.path),
         })
-        const value = {
+        const value: VisualDraft = {
           chart_id: saved.id,
           // Same rule as draw_chart: never expose the on-disk file name to the
           // model; a Markdown line citing it renders as an unresolvable path.
@@ -346,8 +571,14 @@ export function registerSvgFigureTool(ctx: any, drafts: VisualDraftStore, direct
             height: ref.height,
           },
         }
-        drafts.set(exec, value)
-        return value
+        const source: VisualSource = {
+          kind: 'svg',
+          svg: checked.svg,
+          title: typeof args?.title === 'string' ? args.title : undefined,
+          name: typeof args?.name === 'string' ? args.name : undefined,
+          directory,
+        }
+        return drafts.begin(exec, source, value, svgTargets(checked.svg)).value
       } catch (error) {
         throw new Error(`svg_figure 拒绝这张图：${String((error as Error)?.message ?? error)}。修正 SVG 后重新调用；不要跳过画图直接贴源码。`)
       }

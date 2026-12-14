@@ -23,19 +23,47 @@ export type CognitiveDirection = 'DIVERGE' | 'EXTRACT' | 'CONVERGE' | 'FINALIZE'
 export const DIRECTIONS: readonly CognitiveDirection[] = ['DIVERGE', 'EXTRACT', 'CONVERGE', 'FINALIZE']
 
 /**
- * Coerce an untrusted direction.
+ * Coerce an untrusted direction, keeping "unknown" distinguishable from a real
+ * value.
+ *
+ * Parsing needs this three-way result: a planner that sent an empty or
+ * misspelled direction must not overwrite a valid direction already stored on
+ * the task, while a task that genuinely omitted the field still needs the
+ * caller's fallback.
  * @param value - untrusted value.
- * @param fallback - value to use when unknown.
- * @returns a known direction.
+ * @returns the known direction, or undefined when the value is empty/unknown.
  */
-export function asDirection(value: unknown, fallback: CognitiveDirection = 'CONVERGE'): CognitiveDirection {
+export function coerceDirection(value: unknown): CognitiveDirection | undefined {
   const upper = typeof value === 'string' ? value.trim().toUpperCase() : ''
   if (upper === 'DIVERGE' || upper === 'EXTRACT' || upper === 'CONVERGE' || upper === 'FINALIZE') return upper
   // Common synonyms a planner reaches for.
   if (upper === 'EXPLORE' || upper === 'RESEARCH' || upper === 'EXPAND') return 'DIVERGE'
   if (upper === 'SYNTHESIZE' || upper === 'SYNTHESIS' || upper === 'FINAL') return 'FINALIZE'
   if (upper === 'ANALYZE' || upper === 'MINE' || upper === 'EXTRACTION') return 'EXTRACT'
-  return fallback
+  return undefined
+}
+
+/**
+ * Coerce an untrusted direction.
+ * @param value - untrusted value.
+ * @param fallback - value to use when unknown.
+ * @returns a known direction.
+ */
+export function asDirection(value: unknown, fallback: CognitiveDirection = 'CONVERGE'): CognitiveDirection {
+  return coerceDirection(value) ?? fallback
+}
+
+/**
+ * Direction words that planners put in the `direction` slot when they mean the
+ * reader-facing expression intent `DELIVERY` (handoff §3.1). `DELIVERY` is not a
+ * cognitive direction and must never enter {@link CognitiveDirection}; the
+ * parser recovers it into `expression_intent` instead of silently converging.
+ * @param value - untrusted direction value.
+ * @returns true when the value is a delivery-intent word.
+ */
+export function isDeliveryDirectionWord(value: unknown): boolean {
+  const upper = typeof value === 'string' ? value.trim().toUpperCase().replace(/[\s-]+/gu, '_') : ''
+  return upper === 'DELIVERY' || upper === 'DELIVER' || upper === 'FINAL_DELIVERY' || upper === 'DELIVER_FINAL'
 }
 
 /**

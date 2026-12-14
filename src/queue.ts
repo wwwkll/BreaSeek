@@ -7,7 +7,8 @@
  * now" a pure function instead of a side effect spread through the gate.
  */
 import type { Chapter, ChapterStatus, QueueOperation } from './plan.ts'
-import { samePlan } from './plan.ts'
+import { asExpressionIntent, coerceStrategy, samePlan } from './plan.ts'
+import { coerceDirection } from './direction.ts'
 
 export type { QueueOperation }
 
@@ -205,6 +206,29 @@ export function updateTaskQueue(chapters: readonly Chapter[], tasks: readonly Ch
     const { completion, outputRevision, outputStart, outputEnd, ...rest } = task
     return { ...rest, status: task.status === 'COMPLETED' || task.status === 'RUNNING' ? 'COMMITTED' : task.status }
   }
+  /**
+   * Build the patch for a partial update under the same rule the parser uses:
+   * only a usable, explicitly assigned value counts. An absent/empty/misspelled
+   * enum must not erase the value the task already had, and a direction repaired
+   * from a mis-filed DELIVERY is only a fallback — a legal existing direction
+   * wins.
+   */
+  const mergeablePatch = (task: Chapter, old: Chapter | undefined): Record<string, unknown> => {
+    const patch: Record<string, unknown> = {}
+    const deliveryRepair = task.normalization?.some(note => note.field === 'direction' && note.reason === 'direction-delivery') === true
+    for (const key of task.updateFields ?? []) {
+      const value = (task as Record<string, unknown>)[key]
+      if (value === undefined) continue
+      if (key === 'strategy' && coerceStrategy(value) === undefined) continue
+      if (key === 'direction') {
+        if (coerceDirection(value) === undefined) continue
+        if (deliveryRepair && old?.direction !== undefined) continue
+      }
+      if (key === 'expressionIntent' && asExpressionIntent(value) === undefined) continue
+      patch[key] = value
+    }
+    return patch
+  }
   for (const task of tasks) {
     if (supplied.has(task.id)) { rejected.push(`duplicate task update ${task.id}`); continue }
     supplied.add(task.id)
@@ -212,9 +236,11 @@ export function updateTaskQueue(chapters: readonly Chapter[], tasks: readonly Ch
     const old = next[index]
     if (old?.status === 'RUNNING' || old?.status === 'COMPLETED') continue
     if (old?.status === 'CANCELLED') { rejected.push(`cannot revive cancelled task ${task.id}`); continue }
-    const patch = old !== undefined && task.updateFields !== undefined
-      ? Object.fromEntries(task.updateFields.map(key => [key, (task as any)[key]])) : task
+    const patch = old !== undefined && task.updateFields !== undefined ? mergeablePatch(task, old) : task
     const updated = { ...old, ...patch, id: task.id, origin: version } as Chapter
+    // Keep the parser's repair record visible on the merged task; it is not
+    // part of plan identity, so it never makes an unchanged plan look changed.
+    if (task.normalization !== undefined) updated.normalization = task.normalization
     delete updated.updateFields
     if (old === undefined && task.updateFields !== undefined && !task.updateFields.includes('objective') && !task.updateFields.includes('title')) {
       rejected.push(`new task ${task.id} requires an objective`); continue

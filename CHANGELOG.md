@@ -5,8 +5,8 @@
 >
 > **版本号含义**：`v主.次` 对应一轮交付。运行标识见 `src/orchestrator.ts#RUNTIME_BUILD`。
 >
-> **证据边界**：v2.1–v3.29 有逐轮迭代报告与自动化测试基线；v3.30 之后的条目来自 git 提交记录，
-> 变更内容可核对，但尚未补写独立迭代报告。
+> **证据边界**：v2.1–v3.29 有逐轮迭代报告与自动化测试基线；v3.30–v3.31 条目来自 git 提交记录，
+> 变更内容可核对，无独立迭代报告；v3.32 起恢复独立迭代报告（见下）。
 
 ## 一条主线
 
@@ -144,11 +144,39 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 
 ---
 
+## v3.32（独立迭代报告）
+
+**发散复核与交付收敛**（2026-12-12，[ITERATION-v3.32](./docs/04-迭代记录/ITERATION-v3.32.md)，A/B/C/D 四路分工）
+
+- **发散复核（A 提示词 + B 调度）**：全局综合前程序主动唤醒 M2 做一次专项复核，M2 在 `divergence_review` 中给出 EXPAND / COVERED / NO_GAIN / BLOCKED 四处置之一；FINAL 入口先复核，复核未返回前 M1 收不到全局收尾指令；方向计数只作复核线索，不再触发“补两个方向”。
+- **表达与交付（A 提示词）**：M2 常驻规则短化，专项复核才下发完整指令；任务带 `expression_intent`（FINDING/ANALYSIS/DELIVERY），综合/交付走 `global_stage`；M1 按段表达目的写作。
+- **思考档位与压力（C 浮窗 + B/C 参数）**：`m2ThinkingMode = off | key | full` 会话隔离（默认 off；关键决策用默认思考；从不发送 `"default"` 字面量），浮窗悬停/键盘可开、Esc/点外关闭、不写聊天记录、失联明确标“尚未确认”；压力参考字数复用 `answerBudgetChars`（2000–200000）。
+- **回归（D）**：新增 `test/divergence-review.test.mjs` 15 项全部通过；`offline` 新增 1 项措辞过期失败（EXPLORE 指引改写，阈值未放宽，待 A 认领）；其余套件与基线一致，详见报告 §3–§5。
+
+---
+
+## v3.33（独立迭代报告）
+
+**M2 上下文交给模型、交付意图修复与绘图/规划提速**（2026-12-12，[ITERATION-v3.33](./docs/04-迭代记录/ITERATION-v3.33.md)）
+
+- **上下文（用户可见）**：取消插件自定的 `m2ContextTokenBudget`，正常请求整段发送；只有可核实的 provider 超窗拒绝才显式新开上下文段并记录原因、窗口与冷启动。历史索引固定 20 行预览，完整详情按需读取；planner 失败区分超窗/连接/限流/取消/超时/截断/协议，不再把其他故障误当超窗。
+- **交付意图**：`direction: DELIVERY` 误填恢复为 `expression_intent: DELIVERY`，矛盾字段精准拒绝；统一 `resolvedExpressionIntent` 判据贯穿准入、闸门、FINAL 与 M1 简报；预排交付只登记意图，就绪时先专项复核再执行；`global_stage` 回显；专项复核块成为正式 sections，正常/修复/重建同源；复核协议使用已解析的 `decision.divergenceReview`；`already expressed` 分开计划目标与已确认结果。
+- **写作与交付**：开篇允许“有依据、可修正的初步判断”；交付简报不再与“禁止总结/等待后续”互斥；最终综合改为“交付判断 + 行动/改选条件”；M1 常驻视觉规则改为“可先判断、图未发布不得写上图/如图”，保留 Mermaid/SVG 源码禁令与显式要求必画。
+- **绘图**：新增 `revise_chart`，对当前未发布草稿做受限局部修订（标题/文本/字号/图例/移动节点或分组/间距/换行；结构化图重新布局，SVG 仅受限属性），成功才递增版本、失败保留原稿，旧版本/跨会话/发布后修改拒绝。worker 首次指南时预热并分段计时；heatmap 支持定性 `states`、quadrant 支持定性 `items`、gantt 支持 `stages`/`milestones`，图型支持分组/图例/泳道；指南改为先判断、按需画，局部问题优先修订。
+- **规划收敛**：新增 `src/planning-cadence.ts`；普通 lookahead/checkpoint 按目标/计划/回答/证据/决定指纹去重，零增量跳过并记 `cog/planning-skip`；强制触发不跳过；唤醒水位被消费；只有零增量 KEEP 才计入退避；不丢评估、证据与终检。
+- **启动修复**：`draw_chart` / `svg_figure` 输出 schema 中的 `minimum` 不是 DSH 支持的子集，会让整个插件行 activation 失败、`/cog1` 命令不注册（表现为开关可点但不生效）。已移除该关键字，图表注册加异常隔离，并新增 `tool-schema` 回归守护；`plugin_manager` 热重载后插件为 `active`。
+- **回归（实测）**：`load` 39 通过；`offline` 328 通过、2 失败（M2 系统提示词 18653、M1 简报 2340 两项既有提示词长度基线，阈值未放宽）；`sim` 80 通过、6 失败后在 S19 中断（既有基线）；`requirements` 25/26（既有 activation/classify 路径项）。全绿：`context-budget-window` 12、`delivery-synthesis` 25、`orchestrator-delivery` 6、`planning-cadence` 24、`planning-cadence-integration` 8、`divergence-review` 16、`execution-flow` 25、`stabilization` 30、`prompt-prefix` 7、`cognitive-iteration` 14、`incremental-takeover` 23、`runtime-correctness` 32、`chart` 40、`chart-revise` 9、`chart-revise-svg` 4、`figure` 21、`visual-delivery` 5、`client-view` 1、`heading-structure` 9、`m1-prefix-cache` 10。
+- **证据边界**：确定性测试 + 代码审查；**未真实模型复跑**，不改 provider/model/思考默认值，不改 DIRECT。真实输出质量、耗时、超窗恢复与 provider 缓存命中仍待同题复跑。
+
+---
+
 ## 证据边界
 
 - **v2.1–v3.29**：有逐轮迭代报告（`docs/04-迭代记录/`）、自动化测试基线（`load` 38 / `offline` 330 / `sim` 156）、以及验收与复核文档。确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断。
-- **v3.30 之后**：条目来自 git 提交记录，变更文件与内容可逐条核对，但尚未补写独立迭代报告，也未重新核对当时的测试基线。
-- **未验证项**：真实模型复跑、真实浏览器截图、provider 缓存命中均需另行验收，详见 `docs/05-迭代总结/迭代总览.md` 第 5、7 节。
+- **v3.30–v3.31**：条目来自 git 提交记录，变更文件与内容可逐条核对，无独立迭代报告。
+- **v3.32**：有独立迭代报告与实测计数（见上），仍是代码 + 确定性测试，未真实模型复跑。
+- **v3.33**：有独立迭代报告与实测计数（见上）；确定性测试 + 代码审查，未真实模型复跑，`offline` / `sim` / `requirements` 仍有既有失败，不能写成全部通过。
+- **未验证项**：真实模型复跑、真实浏览器截图、provider 缓存命中均需另行验收，详见 `docs/05-迭代总结/迭代总览.md` 第 5、7 节与 `docs/04-迭代记录/ITERATION-v3.33.md`。
 
 ## 相关文档
 

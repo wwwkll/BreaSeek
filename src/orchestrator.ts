@@ -1,4 +1,4 @@
-import { historyIndex, historyDetails, historyDetailPage } from './history.ts'
+import { historyIndex, historyDetailPage } from './history.ts'
 import type { CognitiveRecord } from './history.ts'
 /**
  * COG-1 orchestrator: turn control, planning gate, chapter admission, and
@@ -14,17 +14,18 @@ import type { CognitiveRecord } from './history.ts'
  * context, so every M1 generation stays on the native Agent Loop.
  */
 import type { CogConfig } from './config.ts'
-import { assistantTranscriptMessage, Planner } from './planner.ts'
+import { assistantTranscriptMessage, Planner, purposeForOperation, resolveReasoningEffort } from './planner.ts'
+import type { PlanFailure } from './planner.ts'
 import { StreamObserver } from './observer.ts'
 import type { AssistantStreamFrame } from './observer.ts'
 import { parseDecision } from './protocol.ts'
-import { blueprintSource, deriveBlueprint, executable, replaceFuture, renderPlan, samePlan, withBlueprint } from './plan.ts'
-import type { Chapter, ComplexityOverride, GateState, PlanningDecision, TaskCompletion } from './plan.ts'
+import { blueprintSource, deriveBlueprint, executable, normalizationNotes, replaceFuture, renderPlan, resolvedExpressionIntent, samePlan, withBlueprint } from './plan.ts'
+import type { Chapter, ComplexityOverride, DivergenceReview, GateState, GlobalStage, PlanningDecision, TaskCompletion } from './plan.ts'
 import {
   chapterBrief,
-  checkpointBlock,
   checkpointSections,
   continuationSummary,
+  divergenceReviewBottom,
   M1_STATIC_SECTION,
   articleNumberingBrief,
   goalBlock,
@@ -38,7 +39,7 @@ import {
 import { arcGaps, emptyCognition, markChapterDone, mergeCognition } from './cognition.ts'
 import type { CognitiveState } from './cognition.ts'
 import { Tracer } from './trace.ts'
-import { claimTurn, isOn, releaseTurn } from './switch.ts'
+import { claimTurn, getSessionSettings, getSessionThinkingMode, isOn, releaseTurn } from './switch.ts'
 import { assessActivation, plansAtAll } from './activation.ts'
 import type { ActivationAssessment } from './activation.ts'
 import {
@@ -54,7 +55,7 @@ import type { GlobalPlan, PlanningLevel } from './globalplan.ts'
 import { rankCandidates, renderRanking } from './candidates.ts'
 import { emptyFindings, hasFindings, needsEditorialPass, editorialBrief } from './editorial.ts'
 import type { EditorialFindings } from './editorial.ts'
-import { evaluateFinalization, renderFinalization } from './convergence.ts'
+import { evaluateFinalization, explicitComparisonRequested, directionReviewClue, renderFinalization } from './convergence.ts'
 import type { FinalizationVerdict } from './convergence.ts'
 import {
   countAdmission,
@@ -74,8 +75,8 @@ import {
 } from './rollback.ts'
 import { deepFreeze, estimateTokens, internalControl, internalMessage, oneLine, openingControl, tail, textOf, withTimeout } from './util.ts'
 import { activePhase, canonicalOutcomeId, mergeStrategicPlan, objectiveLedger, outcomeId, resolveOutcomeId, settlePhase, strategicChanged } from './strategic.ts'
-import type { CheckpointSections } from './prompts.ts'
 import type { StrategicPhase, StrategicPlan } from './strategic.ts'
+import type { CheckpointSections } from './prompts.ts'
 import { emptySharedState, mergeSharedState, noteEditorial as noteEditorialFindings } from './sharedstate.ts'
 import type { SharedCognitiveState } from './sharedstate.ts'
 import { updateTaskQueue, validateTaskGraph, approvedAhead, blockedTasks, dependenciesSatisfied, nextAdmissible } from './queue.ts'
@@ -83,16 +84,23 @@ import { classify, confidentDirect, directEscalationSignal, forcedChapterCap, pa
 import type { ComplexityAssessment, RemainingInput } from './complexity.ts'
 import { asDirection, transitionAllowed } from './direction.ts'
 import type { CognitiveDirection } from './direction.ts'
-import { visibleBodyChars, convergencePressure, duplicatesCompleted, finalSynthesisInstruction, ReopeningBudget, repetitionScore } from './guardrails.ts'
+import { visibleBodyChars, convergencePressure, bansIndependentWork, isIndependentWork, duplicatesCompleted, finalSynthesisInstruction, ReopeningBudget, repetitionScore } from './guardrails.ts'
 import type { Pressure } from './guardrails.ts'
 
 import { evidenceAcquired, isResearchTool, toolResult } from './evidence.ts'
 import type { ToolEvidence } from './evidence.ts'
 import { compactSearchQuery, recoverResearch } from './research.ts'
+import { hasDecisionIncrement, mustWake, planningFingerprint, routineKind } from './planning-cadence.ts'
+import type {
+  CadenceRequestRecord,
+  CadenceWakeResult,
+  PlanningCadenceSnapshot,
+  PlanningDecisionBaseline,
+} from './planning-cadence.ts'
 
 type Log = (message: string, ...args: unknown[]) => void
 
-export const RUNTIME_BUILD = 'BreaSeek 2026-12-03 article/v3.31 bounded-opening-recovery'
+export const RUNTIME_BUILD = 'BreaSeek 2026-12-12 article/v3.33 context-speed-delivery'
 
 /** Ablation: a deliberately non-creative planner contract. */
 const FIXED_PLAN_PROMPT = `You are a task splitter. Split the user's request into 4 sequential parts and execute them in order.
@@ -105,8 +113,7 @@ function hasPendingTask(turn: TurnState, admitted: Chapter): boolean {
   return turn.chapters.some(chapter => chapter.id !== admitted.id && (chapter.status === 'COMMITTED' || chapter.status === 'TENTATIVE'))
 }
 
-/** Per-turn counters exposed by the status tool and used by the test report. */
-export interface TurnMetrics {
+/** Per-turn counters exposed by the status tool and used by the test report. */export interface TurnMetrics {
   startedAt: number
   ttftMs: number | undefined
   firstChapterAt: number | undefined
@@ -139,6 +146,8 @@ export interface TurnMetrics {
   staleRejections: number
   /** Planning events merged into an already-running call. */
   coalesced: number
+  /** Routine lookahead/checkpoint wake-ups a cadence check suppressed. */
+  planningSkips: number
 }
 
 function emptyMetrics(): TurnMetrics {
@@ -168,6 +177,7 @@ function emptyMetrics(): TurnMetrics {
     injections: 0,
     staleRejections: 0,
     coalesced: 0,
+    planningSkips: 0,
   }
 }
 
@@ -194,6 +204,71 @@ interface SearchStatus {
   sources: number
   deliveredToM1: boolean
   reason: string
+}
+
+/** Whole-answer progress: research first, then synthesis, delivery, and closed. */
+type AnswerStage = 'research' | 'synthesis' | 'delivery' | 'closed'
+
+/**
+ * Per-turn pressure snapshot (§4.3).
+ *
+ * Captured once at turn start from the validated config and never re-read
+ * from the global config afterwards, so the pressure estimate, the prompt
+ * text, the trace and the status view always show the same number for the
+ * whole turn. One fresh object per turn: no cross-session sharing.
+ */
+interface PressureSnapshot {
+  /** Stable per-turn reference visible body length (answerBudgetChars at start). */
+  outputBudget: number
+  referenceTasks: number
+  referenceMs: number
+  weights: [number, number, number]
+  thresholds: [[number, number], [number, number], [number, number]]
+}
+
+/** Lifecycle of the one dedicated divergence review per user goal. */
+type DivergenceStatus = 'idle' | 'pending' | 'waiting_task' | 'resolved' | 'limited'
+
+/** One assessed-output reference carried by a divergence decision. */
+interface DivergenceRef {
+  taskId: string
+  outputRevision: number
+}
+
+/**
+ * The dedicated pre-synthesis review for the current user goal.
+ *
+ * Only one review completes per goal: new paragraphs, renames, answerRevision
+ * growth or finished tasks never re-trigger it. The goalVersion binds the
+ * review so an old-goal reply can never steer the new objective.
+ */
+interface DivergenceReview {
+  goalVersion: number
+  status: DivergenceStatus
+  /** Plan version under review, when a review ran. */
+  reviewedPlanVersion?: number
+  /** Answer revision under review, when a review ran. */
+  reviewedAnswerRevision?: number
+  /** Disposition M2 gave: EXPAND / COVERED / NO_GAIN / BLOCKED. */
+  action?: 'EXPAND' | 'COVERED' | 'NO_GAIN' | 'BLOCKED'
+  candidate?: string
+  /** Associated follow-up task for EXPAND. */
+  taskId?: string
+  /** Valid assessed-output references for COVERED. */
+  refs?: DivergenceRef[]
+  reason?: string
+}
+
+/**
+ * Context capacity of the routed M2 model, when DSH exposes it.
+ *
+ * `unknown` is a first-class answer: the plugin then sends the request as-is
+ * and reports that the model manages its own window. There is no fallback
+ * constant, guessed table or fixed percentage anywhere in the request path.
+ */
+interface ModelWindowInfo {
+  source: 'provider-metadata' | 'unknown'
+  contextWindow: number | null
 }
 
 interface TurnState {
@@ -229,6 +304,21 @@ interface TurnState {
   /** The bootstrap menu has been removed from the stable head. */
   contextEpoch?: number
   historySentContext?: string
+  /** Context capacity of the route used for this turn's M2 calls, when known. */
+  modelWindow?: ModelWindowInfo
+  /** Last explicit context segment opened because a verifiable window rejection occurred. */
+  lastContextReset?: {
+    reason: string
+    epoch: number
+    previousMessages: number
+    previousEstimatedTokens: number
+    window: ModelWindowInfo
+    at: number
+  }
+  /** Set while rebuilding a segment so the recovery request carries the whole delivered answer. */
+  forceFullObservation?: boolean
+  /** True only for the first request after an explicit context segment opened. */
+  contextEpochStart?: boolean
   observer: StreamObserver
   transcript: any[]
   transcriptReady: boolean
@@ -270,6 +360,12 @@ interface TurnState {
   effectiveness: EffectivenessCounters
   /** The latest convergence verdict, for status and the checkpoint. */
   finalization: FinalizationVerdict | undefined
+  /** Whole-answer progress (research → synthesis → delivery → closed). */
+  answerStage: AnswerStage
+  /** Latest global stage M2 proposed for this goal; runtime stage is `answerStage`. */
+  proposedGlobalStage?: GlobalStage
+  /** The dedicated pre-synthesis divergence review for this goal. */
+  divergenceReview: DivergenceReview
   /** Reasons this turn was already forced once, so forcing stays bounded. */
   forcedReasons: string[]
   /**
@@ -307,6 +403,8 @@ interface TurnState {
   remainingAuthority: 'program' | 'm2'
   /** Stable reference visible body length for unified pressure. */
   lengthBudget: number
+  /** Per-turn pressure config snapshot; pressureOf reads this, never the live config. */
+  pressureSnapshot: PressureSnapshot
   /** Once true, only consolidation/conclusion work may be admitted. */
   initialComplexityAccepted?: boolean
   cognitiveInjections?: CognitiveRecord['injections']
@@ -368,6 +466,27 @@ interface TurnState {
   lastProgressEvidence: string
   lastProgressObjectives: number
   lastProgressFindings: string
+  /**
+   * Last planning request that was actually sent and answered successfully.
+   * Recorded after the reply lands (never on a failure), so a duplicate
+   * routine wake-up is judged against information the planner truly observed.
+   */
+  lastPlanningRequest?: CadenceRequestRecord
+  /** The request currently in flight, for overlap decisions before it settles. */
+  planningRequestInFlight?: CadenceRequestRecord
+  /** Whether the last applied decision carried substantive new value. */
+  lastPlanningIncrement?: boolean
+  /** Monotonic count of observed tool results; part of the cadence fingerprint. */
+  evidenceSeq: number
+  /** Coarse evidence hash; changes only when observed evidence itself changes. */
+  evidenceState: string
+  /** Fingerprint of the version state at the last routine cadence decision. */
+  lastRoutineWakeFingerprint?: string
+  /**
+   * `observer.totalTokens` captured when a routine wake was consumed. A second
+   * routine wake inside the same output window is not re-evaluated per frame.
+   */
+  wakeConsumedAtTokens: number
 }
 
 /** Structured final cognitive state of one finished turn, for M2 inheritance. */
@@ -406,8 +525,9 @@ interface AgentState {
  * Owns the COG-1 loop for live agents. One instance per plugin activation.
  */
 export class Orchestrator {
-  private readonly checkpointData = new WeakMap<object, CheckpointSections>()
   private readonly states = new WeakMap<object, AgentState>()
+  /** Per-route DSH model metadata cache; `unknown` is cached too, never guessed. */
+  private readonly modelWindows = new Map<string, ModelWindowInfo>()
   private readonly planner: Planner
   private readonly ctx: any
   private readonly config: CogConfig
@@ -620,6 +740,7 @@ export class Orchestrator {
           if (entry.callId !== '' && turn.tools.some(tool => tool.callId === entry.callId)) return
           entry.goalVersion = owner?.goalVersion ?? turn.goalVersion
           turn.tools.push(entry)
+          this.noteEvidenceObserved(turn)
           this.tracer.record(this.sid(agent), 'cog/tool', { turn: turn.turn, ...entry,
             result: this.config.diagnosticTrace ? result : undefined })
           if (state !== undefined && isResearchTool(entry.name) && !plansAtAll(turn.activation.mode)) {
@@ -684,29 +805,16 @@ export class Orchestrator {
 
   /** Stable across pre-turn assembly, DIRECT, chapter changes and turn completion. */
   sectionText(agent: any, context?: any): string {
+    void context
     const enabled = this.config.enabled && !this.skip(agent)
       && (this.config.alwaysOn || isOn(this.sid(agent)))
-    let text = enabled ? M1_STATIC_SECTION : ''
-    let variant = enabled ? 'static' : 'off'
-    if (enabled) {
-      const turn = this.states.get(agent)?.turn
-      if (turn != null) {
-        // An active DIRECT or finished turn carries no executor guidance.
-        if (!plansAtAll(turn.activation.mode) || turn.terminal) { text = ''; variant = 'direct' }
-      } else {
-        // The section is assembled before the turn exists, so judge the incoming
-        // goal directly: a DIRECT opening must not carry executor guidance. The
-        // switch's force-orchestration rule is mirrored so a forced turn keeps it.
-        const goal = latestUserText(context?.messages)
-        if (goal !== '') {
-          const activation = assessActivation(goal, this.config)
-          const mode = activation.mode === 'DIRECT' && this.config.switchForcesOrchestration ? 'ASSISTED' : activation.mode
-          if (!plansAtAll(mode)) { text = ''; variant = 'direct' }
-        }
-      }
-    }
+    // Static executor guidance only: identical for DIRECT, orchestrated and
+    // finished turns. Per-repo prefix-cache rule the static section never
+    // carries mode, terminal state or the incoming goal; chapter briefs and
+    // all other dynamic content travel only in bottom-appended continuations.
+    const text = enabled ? M1_STATIC_SECTION : ''
     this.tracer.record(this.sid(agent), 'cog/section', {
-      variant,
+      variant: enabled ? 'static' : 'off',
       agentBound: agent !== undefined && agent !== null,
       chars: text.length,
       hash: hashText(text),
@@ -752,12 +860,35 @@ export class Orchestrator {
           ready: turn.finalization.ready,
           blockers: turn.finalization.blockers,
         },
+        answerStage: turn.answerStage,
+        proposedGlobalStage: turn.proposedGlobalStage ?? null,
+        divergenceReview: { ...turn.divergenceReview },
         terminal: turn.terminal,
         answerRevision: turn.answerRevision,
         plannerObservedRevision: turn.plannerObservedRevision,
+        // Cadence diagnostics only: what the last answered request carried, and
+        // how many routine wake-ups were merged or skipped. No prompt content.
+        planningCadence: {
+          policy: 'bare lookahead/checkpoint only; every mandatory trigger and all assessment/evidence/final checks always wake',
+          lastRequest: turn.lastPlanningRequest ?? null,
+          inFlight: turn.planningRequestInFlight ?? null,
+          lastDecisionIncrement: turn.lastPlanningIncrement ?? null,
+          evidenceSeq: turn.evidenceSeq,
+          evidenceState: turn.evidenceState,
+          lastRoutineWakeFingerprint: turn.lastRoutineWakeFingerprint ?? null,
+          wakeConsumedAtTokens: turn.wakeConsumedAtTokens,
+          skipped: turn.metrics.planningSkips,
+          coalesced: turn.metrics.coalesced,
+        },
         lastInjection: turn.lastInjection ?? null,
         lastGateMode: turn.lastGateMode ?? null,
         context: turn.contextStats ?? null,
+        m2Context: {
+          requestLimit: 'model-managed (no plugin token cap)',
+          window: turn.modelWindow ?? { source: 'unknown', contextWindow: null },
+          estimation: 'estimateTokens heuristic (UTF-16 code units / 4); display-only',
+          lastReset: turn.lastContextReset ?? null,
+        },
         strategic: turn.strategicPlan === undefined ? null : {
           version: turn.strategicPlan.version,
           phase: turn.phase ?? null,
@@ -810,6 +941,7 @@ export class Orchestrator {
         answerChars: turn.observer.answer.length,
         answerTokens: turn.observer.totalTokens,
         lengthBudget: turn.lengthBudget,
+        pressureSnapshot: { ...turn.pressureSnapshot, weights: [...turn.pressureSnapshot.weights], thresholds: turn.pressureSnapshot.thresholds.map(pair => [...pair]) },
         forcedConvergence: turn.forcedConvergence,
         convergenceAtChars: turn.convergenceAtChars ?? null,
         pendingSearches: turn.searchRequests.map(request => ({ id: request.id, batchId: request.batchId,
@@ -949,6 +1081,11 @@ export class Orchestrator {
       activation.mode = 'ASSISTED'
       activation.reason = `${activation.reason}; the composer switch is on, so DIRECT becomes ASSISTED`
     }
+    // Pressure config is snapshotted once per turn (§4.3): every later read
+    // (pressure estimate, prompt text, trace, status view) uses this object,
+    // never the live global config, so one turn always shows one number.
+    // A per-session answerBudgetChars override wins over the global value.
+    const pressureSnapshot = this.snapshotPressureConfig(this.sid(state.agent))
     const turn: TurnState = {
       turn: payload.turn,
       observationEpoch: 0,
@@ -994,6 +1131,8 @@ export class Orchestrator {
       replanPending: false,
       effectiveness: emptyEffectiveness(),
       finalization: undefined,
+      answerStage: 'research',
+      divergenceReview: { goalVersion: 1, status: 'idle' },
       forcedReasons: [],
       terminal: false,
       answerRevision: 0,
@@ -1011,7 +1150,8 @@ export class Orchestrator {
       ttscMs: undefined,
       remaining: activation.complexity,
       remainingAuthority: 'program',
-      lengthBudget: this.lengthBudgetFor(activation.complexity),
+      lengthBudget: pressureSnapshot.outputBudget,
+      pressureSnapshot,
       forcedConvergence: false,
       initialComplexity: { ...activation.complexity },
       requiredObjectives: [],
@@ -1035,6 +1175,13 @@ export class Orchestrator {
       lastProgressEvidence: '',
       lastProgressObjectives: 0,
       lastProgressFindings: '',
+      lastPlanningRequest: undefined,
+      planningRequestInFlight: undefined,
+      lastPlanningIncrement: undefined,
+      evidenceSeq: 0,
+      evidenceState: '',
+      lastRoutineWakeFingerprint: undefined,
+      wakeConsumedAtTokens: 0,
     }
     state.turn = turn
     // The effective configuration is part of the diagnostic record: a trace is
@@ -1119,6 +1266,11 @@ export class Orchestrator {
     // A goal edit within the same user turn preserves accumulated scale and HIGH latch.
     turn.evidenceRequirement = researchRequested(goal) ? 'external' : undefined
     turn.finalRequested = false
+    // A substantively new goal restarts the whole-answer progress and the
+    // dedicated review: an old-goal verdict never authorizes new synthesis.
+    turn.answerStage = 'research'
+    turn.proposedGlobalStage = undefined
+    turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'idle' }
     turn.plannerObservedRevision = -1
     turn.transcriptReady = true
     turn.transcript = [...turn.transcript, deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user',
@@ -1150,6 +1302,7 @@ export class Orchestrator {
     this.cancelPendingSearches(turn, 'turn ended before this batch could execute', this.sid(state.agent))
     // Terminal latch first: anything that lands from here on is stale.
     turn.terminal = true
+    this.setAnswerStage(turn, 'closed', this.sid(state.agent), `turn ended: ${reason}`)
     state.closedTurns ??= new Set()
     state.closedTurns.add(turn.turn)
     state.turn = null
@@ -1354,10 +1507,35 @@ export class Orchestrator {
     }
     if (change.addedTokens <= 0) return
     if (turn.observer.unmarkedTokens < this.wakeThreshold(turn)) return
+    // A request already accepted this sitting is reading the same stream; more
+    // of the same text (below the watermark it observed) is not a new wake.
+    if (state.planning !== null && turn.observer.totalTokens <= turn.wakeConsumedAtTokens) return
     // A checkpoint while the approved window is thin is a lookahead call: M2
     // prepares and approves the next task while M1 is still writing this one.
     // With two tasks already approved it is a routine checkpoint.
     const trigger = approvedAhead(turn.chapters) < 2 ? 'lookahead' : 'checkpoint'
+    // Routine cadence: only these proactive triggers may be coalesced. The
+    // version fingerprint (goal/plan/answer/evidence/decision) is the unit of
+    // "new information"; a text frame alone does not create any. The same
+    // fingerprint is therefore judged at most once, so a long stream cannot
+    // re-enter this path for every delta after the threshold.
+    const fingerprint = this.cadenceFingerprint(turn)
+    if (fingerprint === turn.lastRoutineWakeFingerprint) return
+    turn.lastRoutineWakeFingerprint = fingerprint
+    const verdict = this.cadenceVerdict(turn, trigger)
+    if (!verdict.wake) {
+      this.recordPlanningSkip(state, turn, trigger, verdict, { stage: 'stream' })
+      return
+    }
+    // A request already in flight reads the same stream. Hand the wake to the
+    // coalescing path: it queues genuinely new information (a changed
+    // fingerprint) and records its own skip otherwise, but never opens a second
+    // planning slot.
+    if (state.planning !== null) {
+      void this.triggerPlanning(state, turn, trigger)
+      return
+    }
+    this.recordPlanningCadence(state, turn, trigger, verdict, { stage: 'stream' })
     void this.triggerPlanning(state, turn, trigger)
   }
 
@@ -1566,6 +1744,26 @@ export class Orchestrator {
     // Only the runtime's own verdict counts: `applyDecision` may already have
     // refused a premature FINAL and replaced it with the part that closes the
     // arc gap, in which case the turn must keep going.
+    // Legacy/manual stopping paths may set `finalRequested` without an
+    // authority. An unverified early close must not discard a named unmet
+    // objective: install the same targeted repair the runtime would use, then
+    // let the normal admission loop steer it. M2-authorized FINAL and the
+    // runtime backstops keep their terminal semantics.
+    if (turn.finalRequested && turn.finalAuthority === undefined) {
+      const unmet = this.unmetRequirements(turn)
+      const pending = turn.chapters.some(task => ['COMMITTED', 'TENTATIVE', 'LOCKED', 'RUNNING'].includes(task.status))
+      if ((unmet.length > 0 || pending) && turn.metrics.fallbacks < 1) {
+        turn.finalRequested = false
+        turn.finalAuthority = undefined
+        const installed = this.installFallbackPlan(turn)
+        this.tracer.record(this.sid(agent), 'cog/recovery', {
+          turn: turn.turn,
+          reason: installed ? 'unverified early FINAL repaired with one unmet objective' : 'unverified early FINAL had no installable repair',
+          installed,
+          planVersion: turn.planVersion,
+        })
+      }
+    }
     if (turn.finalRequested) {
       if (turn.finalAuthority === 'm2') {
         // An M2-accepted FINAL is terminal. A pending local editorial repair may
@@ -1669,8 +1867,22 @@ export class Orchestrator {
           let attempted = 0
           while (next === undefined && !turn.finalRequested && attempted < 2) {
             const unassessed = turn.chapters.filter(task => task.status === 'COMPLETED' && task.completion === undefined)
-            const trigger = unassessed.length > 0 && !turn.assessmentAsked
-              ? 'chapter-boundary' : !turn.finalizationAsked ? 'finalization' : undefined
+            // Queue exhaustion is the other moment global synthesis begins:
+            // register the dedicated review before the generic finalization so
+            // the closing decision is never taken on unreviewed work.
+            if (turn.divergenceReview.status === 'idle' && this.needsDivergenceReview(turn)) {
+              turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'pending', reason: 'queue exhausted before the dedicated review' }
+              this.tracer.record(this.sid(agent), 'cog/divergence-review', {
+                turn: turn.turn, status: 'pending', trigger: 'queue-exhausted',
+                goalVersion: turn.goalVersion, planVersion: turn.planVersion,
+              })
+            }
+            // The dedicated review outranks the generic finalization: an
+            // unresolved review must be answered before any global close.
+            const trigger = turn.divergenceReview.status === 'pending' || this.needsDivergenceReview(turn)
+              ? 'divergence-review'
+              : unassessed.length > 0 && !turn.assessmentAsked
+                ? 'chapter-boundary' : !turn.finalizationAsked ? 'finalization' : undefined
             if (trigger === undefined) break
             if (trigger === 'chapter-boundary') {
               turn.assessmentAsked = true
@@ -1738,6 +1950,47 @@ export class Orchestrator {
       const [ready] = turn.chapters.splice(next.index, 1)
       turn.chapters.splice(turn.completedCount, 0, ready)
       next = { index: turn.completedCount, chapter: ready }
+    }
+    if (this.isSynthesisChapter(next.chapter) && !this.admitSynthesisAllowed(turn, next.chapter).allowed) {
+      // One shared admission check guards every synthesis handoff. A pending
+      // review gets its bounded wait here; a waiting supplement (or HIGH
+      // pressure) holds synthesis while other admissible work runs first.
+      if (this.needsDivergenceReview(turn)) {
+        turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'pending', reason: 'synthesis admission gated at the boundary' }
+        this.tracer.record(this.sid(agent), 'cog/divergence-review', { turn: turn.turn, status: 'pending', trigger: 'admission', goalVersion: turn.goalVersion })
+      }
+      if (turn.divergenceReview.status === 'pending' && state.planning === null && turn.planRounds < this.config.maxPlanRounds) {
+        const remainingWait = Math.max(0, this.config.gateTimeoutMs - (Date.now() - admissionStartedAt))
+        if (remainingWait > 0 && !signal.aborted && state.turn === turn && !turn.terminal) {
+          await withTimeout(this.triggerPlanning(state, turn, 'divergence-review'), remainingWait, signal)
+          if (signal.aborted || state.turn !== turn || turn.terminal) return
+        }
+      }
+      const recheck = this.admitSynthesisAllowed(turn, turn.chapters[next.index] as Chapter)
+      if (!recheck.allowed) {
+        if (turn.divergenceReview.status === 'pending') {
+          // Bounded wait over: record limited and continue with the stated
+          // boundary instead of stalling the turn; never mark it passed.
+          turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'limited',
+            reviewedPlanVersion: turn.planVersion, reviewedAnswerRevision: turn.answerRevision,
+            reason: 'review wait bounded at admission; synthesize with the stated boundary' }
+          this.setAnswerStage(turn, 'synthesis', this.sid(agent), 'divergence review limited at admission')
+          this.tracer.record(this.sid(agent), 'cog/divergence-review', { turn: turn.turn, status: 'limited', trigger: 'admission-timeout', goalVersion: turn.goalVersion })
+        } else {
+          const altIndex = turn.chapters.findIndex(candidate => candidate.status === 'COMMITTED'
+            && !this.isSynthesisChapter(candidate) && dependenciesSatisfied(candidate, turn.chapters))
+          if (altIndex >= 0 && altIndex !== next.index) {
+            this.tracer.record(this.sid(agent), 'cog/admit-held', { turn: turn.turn, taskId: next.chapter.id, reason: recheck.reason, instead: turn.chapters[altIndex]?.id })
+            next = { index: altIndex, chapter: turn.chapters[altIndex] as Chapter }
+          } else {
+            this.tracer.record(this.sid(agent), 'cog/admit-held', { turn: turn.turn, taskId: next.chapter.id, reason: recheck.reason })
+            return
+          }
+        }
+      }
+    }
+    if (this.isSynthesisChapter(turn.chapters[next.index] as Chapter)) {
+      this.setAnswerStage(turn, 'synthesis', this.sid(agent), `synthesis ${(turn.chapters[next.index] as Chapter).id} admitted`)
     }
     const chapter = turn.chapters[next.index] as Chapter
     // A chapter without a contract makes M1 improvise, which is the failure the
@@ -1813,7 +2066,13 @@ export class Orchestrator {
       blueprint: source,
     }
     // Final synthesis integrates what exists; it never regenerates the answer.
-    const finalInstruction = admitted.strategy === 'FINALIZE'
+    // The same resolved expression intent used by admission, the gate and the
+    // FINAL checks decides this: a FINALIZE strategy or an effective DELIVERY
+    // task (including a field repaired by the parser) carries the delivery
+    // instruction (§3.1). It is never inferred from raw JSON wording.
+    const admittedIntent = resolvedExpressionIntent(admitted)
+    const synthesisAdmitted = this.isSynthesisChapter(admitted)
+    const finalInstruction = synthesisAdmitted
       ? finalSynthesisInstruction({
           unresolvedRequired: turn.chapters
             .filter(chapter => chapter.status === 'TENTATIVE' || chapter.status === 'COMMITTED')
@@ -1870,6 +2129,8 @@ export class Orchestrator {
       rulesChars: (M1_RULES + NARRATIVE_RULES).length,
       chapter: admitted.id,
       strategy: admitted.strategy,
+      expressionIntent: admittedIntent,
+      synthesis: synthesisAdmitted,
       index: next.index,
       planVersion: turn.planVersion,
       blueprint: source,
@@ -1931,6 +2192,20 @@ export class Orchestrator {
     const started = Date.now()
     this.linkEvidenceDependencies(turn, this.sid(state.agent))
     const approved = nextAdmissible(turn.chapters, turn.lastDecision?.nextChapterId)
+    // Planned delivery work may wait in the queue; execution may not. As soon
+    // as a delivery/synthesis task is the one ready to run, register the
+    // dedicated review so the fast path, the bounded wait and admission all see
+    // the same state and M1 never receives the delivery brief before it.
+    if (approved !== undefined && this.isSynthesisChapter(approved.chapter) && this.needsDivergenceReview(turn)) {
+      turn.divergenceReview = {
+        goalVersion: turn.goalVersion, status: 'pending',
+        reason: 'first delivery task is next; the dedicated review runs before generation',
+      }
+      this.tracer.record(this.sid(state.agent), 'cog/divergence-review', {
+        turn: turn.turn, status: 'pending', trigger: 'delivery-ready',
+        goalVersion: turn.goalVersion, planVersion: turn.planVersion, taskId: approved.chapter.id,
+      })
+    }
     // Completion assessment is not optional for dependent work: when the next
     // approved task needs the findings of the one that just finished, the
     // planner must be allowed to say "that objective was not met" before the
@@ -1942,6 +2217,20 @@ export class Orchestrator {
       && (justCompleted !== undefined || turn.takeover || turn.observer.answer.length > 120)
       && (turn.answerRevision > turn.plannerObservedRevision || turn.observer.answer.length > (turn.plannerObservedChars ?? 0))
     if (this.config.admitWithoutPlanner && approved !== undefined && !turn.finalRequested && !needsCompletionAssessment) {
+      // Global synthesis never fast-paths past the dedicated review gate:
+      // fall through to the bounded blocking path, which wakes the review.
+      const synthesisHeld = this.isSynthesisChapter(approved.chapter)
+        && (this.needsDivergenceReview(turn)
+          || turn.divergenceReview.status === 'pending'
+          || turn.divergenceReview.status === 'waiting_task')
+      if (synthesisHeld && this.needsDivergenceReview(turn)) {
+        turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'pending', reason: 'synthesis admission gated' }
+        this.tracer.record(this.sid(state.agent), 'cog/divergence-review', {
+          turn: turn.turn, status: 'pending', trigger: 'gate',
+          goalVersion: turn.goalVersion, planVersion: turn.planVersion,
+        })
+      }
+      if (!synthesisHeld) {
       // Coalescing window, not a gate: give a planner that is ALREADY running a
       // few milliseconds to land a decision, then admit regardless. Starting a
       // new planner call here would turn every chapter boundary back into the
@@ -1973,6 +2262,7 @@ export class Orchestrator {
       }
       // The plan changed while we waited (for example FINAL or a replacement):
       // fall through to the blocking bookkeeping so that change is respected.
+      }
     }
     if (signal.aborted) return turn.lastDecision
     // No approved chapter exists, so the turn genuinely needs a plan to
@@ -2000,15 +2290,17 @@ export class Orchestrator {
         continue
       }
       if (requestedBoundary > 0 && turn.plannerObservedRevision >= turn.answerRevision
-        && (turn.plannerObservedChars ?? 0) >= turn.observer.answer.length && nextAdmissible(turn.chapters) !== undefined) break
-      if (requestedBoundary >= 2 || !this.boundaryPlanningWorthwhile(turn)) break
+        && (turn.plannerObservedChars ?? 0) >= turn.observer.answer.length && nextAdmissible(turn.chapters) !== undefined
+        && turn.divergenceReview.status !== 'pending') break
+      if (requestedBoundary >= 2 || (!this.boundaryPlanningWorthwhile(turn) && turn.divergenceReview.status !== 'pending')) break
       requestedBoundary += 1
       // A queue with approved-but-blocked tasks is a dependency wait, not a
       // boundary that a routine replan fixes; name the trigger accordingly so
-      // the planner sees why it was woken.
+      // the planner sees why it was woken. A pending divergence review always
+      // wakes its dedicated call.
       const dependencyWait = blockedTasks(turn.chapters).length > 0
       await withTimeout(
-        this.triggerPlanning(state, turn, dependencyWait ? 'dependency' : 'chapter-boundary'),
+        this.triggerPlanning(state, turn, turn.divergenceReview.status === 'pending' ? 'divergence-review' : dependencyWait ? 'dependency' : 'chapter-boundary'),
         Math.max(0, deadline - Date.now()),
         signal,
       )
@@ -2024,6 +2316,21 @@ export class Orchestrator {
       mode: 'blocking',
     })
     let next = nextAdmissible(turn.chapters, turn.lastDecision?.nextChapterId)
+    if (next !== undefined && this.isSynthesisChapter(next.chapter) && turn.divergenceReview.status === 'pending') {
+      // The bounded wait did not resolve the review (timeout, failure, or a
+      // late protocol error). Record it as limited and continue with what
+      // remains instead of waiting without bound; never mark it passed.
+      turn.divergenceReview = {
+        goalVersion: turn.goalVersion, status: 'limited',
+        reviewedPlanVersion: turn.planVersion, reviewedAnswerRevision: turn.answerRevision,
+        reason: 'review wait bounded by the gate deadline; synthesize with the stated boundary',
+      }
+      this.setAnswerStage(turn, 'synthesis', this.sid(state.agent), 'divergence review limited at the gate')
+      this.tracer.record(this.sid(state.agent), 'cog/divergence-review', {
+        turn: turn.turn, status: 'limited', trigger: 'gate-timeout',
+        goalVersion: turn.goalVersion, planVersion: turn.planVersion,
+      })
+    }
     if (next === undefined) {
       // FALLBACK: promote the first tentative chapter of the current plan
       // version whose dependencies are satisfied. A retired chapter from an
@@ -2063,6 +2370,238 @@ export class Orchestrator {
     if (turn.planRounds >= this.config.maxPlanRounds) return false
     if (turn.chapters.length === 0) return true
     return ((turn.takeover || turn.completedCount > 0 || turn.observer.answer.length > 120) && turn.observer.answer.length > (turn.plannerObservedChars ?? 0)) || turn.plannerObservedRevision < turn.answerRevision || turn.chapters.some(task => task.status === 'COMPLETED' && task.completion === undefined)
+  }
+
+  // ------------------------------------------------------ planning cadence
+
+  /**
+   * Coarse, delivery-independent evidence identity for the cadence fingerprint.
+   *
+   * Only the tool reference, name, acquisition state and result hash are hashed:
+   * `deliveredToM2` changes every time a request is sent and must never look
+   * like new evidence. The same computation is used for the current snapshot and
+   * for the record of a sent request, so equal evidence always hashes equal.
+   * @param turn - the turn.
+   * @returns an eight-character evidence hash.
+   */
+  private evidenceStateOf(turn: TurnState): string {
+    return hashText(JSON.stringify(turn.tools.map(tool => [tool.ref, tool.name, tool.acquisition, tool.resultHash])))
+  }
+
+  /**
+   * Count one observed tool result as new evidence. Only new observations
+   * advance the sequence; replaying a known call is filtered before the push.
+   * @param turn - the turn (mutated).
+   */
+  private noteEvidenceObserved(turn: TurnState): void {
+    turn.evidenceSeq += 1
+    turn.evidenceState = this.evidenceStateOf(turn)
+  }
+
+  /**
+   * Version fingerprint of the current turn, used to judge one routine wake at
+   * most once per state. Includes `decisionSeq` so a decision (even a KEEP)
+   * reopens the check, exactly like `planningFingerprint`.
+   * @param turn - the turn.
+   * @returns the deterministic cadence fingerprint.
+   */
+  private cadenceFingerprint(turn: TurnState): string {
+    return planningFingerprint({
+      goalVersion: turn.goalVersion,
+      planVersion: turn.planVersion,
+      answerRevision: turn.answerRevision,
+      evidenceSeq: turn.evidenceSeq,
+      decisionSeq: turn.decisionSeq,
+    })
+  }
+
+  /**
+   * Build the complete cadence snapshot. Optional fields are passed explicitly
+   * (`null` for "evaluated and empty") so a thin integration can never suppress
+   * mandatory work by omission.
+   * @param turn - the turn.
+   * @param trigger - the trigger under judgement.
+   * @param lastRequest - record to compare against; defaults to the last
+   *   successfully answered request, or the one in flight.
+   * @returns the snapshot for {@link mustWake}.
+   */
+  private cadenceSnapshot(
+    turn: TurnState,
+    trigger: string,
+    lastRequest?: CadenceRequestRecord | null,
+  ): PlanningCadenceSnapshot {
+    const next = nextAdmissible(turn.chapters, turn.lastDecision?.nextChapterId)
+    const previous = lastRequest === undefined
+      ? turn.planningRequestInFlight ?? turn.lastPlanningRequest ?? null
+      : lastRequest
+    return {
+      trigger,
+      goalVersion: turn.goalVersion,
+      planVersion: turn.planVersion,
+      answerRevision: turn.answerRevision,
+      evidenceSeq: turn.evidenceSeq,
+      decisionSeq: turn.decisionSeq,
+      evidenceState: turn.evidenceState,
+      tasks: turn.chapters.map(task => ({
+        id: task.id,
+        status: task.status,
+        assessed: task.completion !== undefined,
+        completion: task.completion,
+        outputRevision: task.outputRevision,
+      })),
+      nextAdmissible: next === undefined ? null : next.chapter.id,
+      lastDecisionIncrement: turn.lastPlanningIncrement,
+      repairFeedback: turn.planningFeedback,
+      lastRequest: previous,
+    }
+  }
+
+  /** One cadence verdict for the current turn state and trigger. */
+  private cadenceVerdict(turn: TurnState, trigger: string, lastRequest?: CadenceRequestRecord | null): CadenceWakeResult {
+    return mustWake(this.cadenceSnapshot(turn, trigger, lastRequest))
+  }
+
+  /**
+   * Baseline for the "did this KEEP add anything?" test in {@link hasDecisionIncrement}.
+   *
+   * `hasDecisionIncrement` compares the decision's own patch canonically against
+   * the baseline. Passing the whole `SharedCognitiveState` would always differ
+   * (it has revision/sequence fields the patch never echoes), so the baseline is
+   * projected to exactly the keys the patch carries. Supported snake_case aliases
+   * map onto their runtime field. Only the two fields the decision touches are
+   * projected, so a bare KEEP pays nothing.
+   * @param turn - the turn before applying the decision.
+   * @param decision - the parsed decision.
+   * @returns the projected baseline, or undefined when neither field is present.
+   */
+  private cadenceDecisionBaseline(
+    turn: TurnState,
+    decision: PlanningDecision,
+  ): PlanningDecisionBaseline | undefined {
+    const alias: Record<string, string> = {
+      established_facts: 'facts',
+      working_assumptions: 'assumptions',
+      rejected_alternatives: 'rejected',
+      open_questions: 'unresolved',
+      important_uncertainties: 'uncertainties',
+      research_findings: 'findings',
+      accepted_decisions: 'decisions',
+      resolved_questions: 'resolved',
+      resolved: 'resolved',
+    }
+    const project = (patch: unknown, source: unknown): unknown => {
+      if (patch === null || patch === undefined || typeof patch !== 'object' || Array.isArray(patch)) return undefined
+      const record = patch as Record<string, unknown>
+      const prior = source as Record<string, unknown>
+      const projected: Record<string, unknown> = {}
+      for (const key of Object.keys(record)) projected[key] = prior[alias[key] ?? key]
+      return projected
+    }
+    const baseline: PlanningDecisionBaseline = {}
+    const shared = project(decision.sharedState, turn.sharedState)
+    if (shared !== undefined) baseline.sharedState = shared
+    const remaining = project(decision.remainingComplexity, turn.remaining)
+    if (remaining !== undefined) baseline.remainingComplexity = remaining
+    return baseline.sharedState === undefined && baseline.remainingComplexity === undefined ? undefined : baseline
+  }
+
+  /**
+   * Record a suppressed routine wake-up. The skip is observable: trigger,
+   * cadence reason, the request fingerprint, and how much output remains before
+   * the next threshold check. Nothing else changes: no plan round, no
+   * transcript entry and no model call.
+   * @param state - agent state.
+   * @param turn - the turn.
+   * @param trigger - the routine trigger that was not served.
+   * @param verdict - cadence verdict that suppressed it.
+   * @param extra - additional content-free diagnostic fields.
+   */
+  private recordPlanningSkip(
+    state: AgentState,
+    turn: TurnState,
+    trigger: string,
+    verdict: CadenceWakeResult,
+    extra: Record<string, unknown> = {},
+  ): void {
+    turn.metrics.planningSkips += 1
+    const skipReason = typeof extra.skipReason === 'string' ? extra.skipReason : verdict.reason
+    this.tracer.record(this.sid(state.agent), 'cog/planning-skip', {
+      turn: turn.turn,
+      trigger,
+      reason: skipReason,
+      cadenceReason: verdict.reason,
+      wake: false,
+      fingerprint: verdict.fingerprint,
+      previousFingerprint: verdict.previousFingerprint ?? null,
+      planRounds: turn.planRounds,
+      planVersion: turn.planVersion,
+      answerRevision: turn.answerRevision,
+      evidenceSeq: turn.evidenceSeq,
+      unmarkedTokens: turn.observer.unmarkedTokens,
+      wakeThresholdTokens: this.wakeThreshold(turn),
+      nextWakeAtTokens: Math.max(0, this.wakeThreshold(turn) - turn.observer.unmarkedTokens),
+      lastDecisionIncrement: turn.lastPlanningIncrement ?? null,
+      ...extra,
+    })
+  }
+
+  /**
+   * Record an accepted routine cadence decision. `cog/planning-skip` and this
+   * event are appended only; every earlier trace name is unchanged.
+   * @param state - agent state.
+   * @param turn - the turn.
+   * @param trigger - the routine trigger being served.
+   * @param verdict - the cadence verdict.
+   * @param extra - additional content-free diagnostic fields.
+   */
+  private recordPlanningCadence(
+    state: AgentState,
+    turn: TurnState,
+    trigger: string,
+    verdict: CadenceWakeResult,
+    extra: Record<string, unknown> = {},
+  ): void {
+    this.tracer.record(this.sid(state.agent), 'cog/planning-cadence', {
+      turn: turn.turn,
+      trigger,
+      reason: verdict.reason,
+      wake: verdict.wake,
+      fingerprint: verdict.fingerprint,
+      previousFingerprint: verdict.previousFingerprint ?? null,
+      planRounds: turn.planRounds,
+      planVersion: turn.planVersion,
+      answerRevision: turn.answerRevision,
+      evidenceSeq: turn.evidenceSeq,
+      unmarkedTokens: turn.observer.unmarkedTokens,
+      wakeThresholdTokens: this.wakeThreshold(turn),
+      ...extra,
+    })
+  }
+
+  /**
+   * Record the request a successful planning reply actually answered.
+   *
+   * The record carries what the request rendered, not the state after the
+   * decision was applied: goal/plan/answer versions and evidence identity at
+   * build time. A failed request never creates this record, so the next routine
+   * wake compares against real observed information.
+   * @param turn - the turn.
+   * @param record - versions/evidence the request carried.
+   * @param carriedTokens - output tokens visible when the request was built.
+   * @returns the stored record.
+   */
+  private notePlanningRequestAnswered(
+    turn: TurnState,
+    record: CadenceRequestRecord,
+    carriedTokens: number,
+  ): CadenceRequestRecord {
+    const stored: CadenceRequestRecord = {
+      ...record,
+      fingerprint: record.fingerprint ?? planningFingerprint(record),
+    }
+    turn.lastPlanningRequest = stored
+    turn.wakeConsumedAtTokens = Math.max(turn.wakeConsumedAtTokens, carriedTokens)
+    return stored
   }
 
   /**
@@ -2208,6 +2747,7 @@ export class Orchestrator {
         if (entry === undefined) {
           entry = toolResult(recovery.call, recovery.result, chapter.id, turn.tools.length + 1)
           turn.tools.push(entry)
+          this.noteEvidenceObserved(turn)
           this.tracer.record(sid, 'cog/tool', { turn: turn.turn, ...entry, origin: 'm2-batch',
             result: this.config.diagnosticTrace ? recovery.result : undefined })
         } else if (entry.taskId !== chapter.id) {
@@ -2389,8 +2929,28 @@ export class Orchestrator {
       // Event coalescing: one planner call at a time, and only the strongest
       // pending reason survives. A checkpoint that arrives while a
       // chapter-boundary call is already running adds nothing — the boundary
-      // call reads the same output and decides more.
+      // call reads the same output and decides more. A pending ordinary
+      // checkpoint is upgraded when a divergence review is requested; an
+      // already-sent request is never relabelled as a review — the review
+      // runs as its own call once the in-flight one lands.
       const running = state.planningTrigger ?? ''
+      // A routine lookahead/checkpoint that carries no information beyond the
+      // request already in flight is dropped here instead of being queued:
+      // scheduling one more identical request after it lands is pure cost.
+      // Mandatory triggers skip this check and keep the existing priority path.
+      if (routineKind(trigger) === 'routine') {
+        const verdict = this.cadenceVerdict(turn, trigger)
+        if (!verdict.wake) {
+          this.recordPlanningSkip(state, turn, trigger, verdict, {
+            stage: 'coalesce', overlapping: true, inFlightTrigger: running,
+            skipReason: 'overlapped-in-flight',
+          })
+          return state.planning
+        }
+        this.recordPlanningCadence(state, turn, trigger, verdict, {
+          stage: 'coalesce', overlapping: true, inFlightTrigger: running,
+        })
+      }
       const queuedPriority = state.queuedTrigger === null ? -1 : planningPriority(state.queuedTrigger)
       if (planningPriority(trigger) > queuedPriority) state.queuedTrigger = trigger
       turn.metrics.coalesced += 1
@@ -2413,14 +2973,25 @@ export class Orchestrator {
       state.queuedTrigger = null
       // Re-run the queued event only if it still has something new to read.
       // A checkpoint that saw no new output and a boundary whose revision was
-      // already observed are both redundant by definition.
-      const worth = queued === null
+      // already observed are both redundant by definition. The cadence verdict
+      // then adds the same "new information" test the streaming path uses; a
+      // mandatory queued trigger is never suppressed by it.
+      let worth = queued === null
         ? false
-        : queued.startsWith('goal-change') || queued.startsWith('finalization')
+        : queued.startsWith('goal-change') || queued.startsWith('divergence-review') || queued.startsWith('finalization')
           ? true
         : queued.startsWith('checkpoint')
           ? turn.observer.unmarkedTokens >= this.wakeThreshold(turn)
           : this.boundaryPlanningWorthwhile(turn)
+      if (worth && queued !== null) {
+        const verdict = this.cadenceVerdict(turn, queued)
+        if (!verdict.wake) {
+          this.recordPlanningSkip(state, turn, queued, verdict, { stage: 'requeue' })
+          worth = false
+        } else {
+          this.recordPlanningCadence(state, turn, queued, verdict, { stage: 'requeue' })
+        }
+      }
       if (worth && state.turn === turn && !turn.terminal && !turn.finalRequested) {
         void this.triggerPlanning(state, turn, queued as string)
       }
@@ -2433,6 +3004,9 @@ export class Orchestrator {
    * Which planning operation a trigger represents. The operation, not a single
    * global ceiling, decides the output budget: an initial plan is the only call
    * that writes the whole framework, and a routine checkpoint must not.
+   * The dedicated divergence review and the global synthesis/finalization
+   * decision are distinguished (§4.2) so key-mode thinking applies to real
+   * global tradeoffs and stays off for mere completion confirmations.
    * @param trigger - the event that woke the planner.
    * @returns the operation name.
    */
@@ -2441,6 +3015,8 @@ export class Orchestrator {
     if (trigger.startsWith('goal-change')) return 'replan'
     if (trigger.startsWith('lookahead')) return 'lookahead'
     if (trigger.startsWith('dependency')) return 'replan'
+    if (trigger.startsWith('divergence-review')) return 'divergence-review'
+    if (trigger.startsWith('synthesis') || trigger.startsWith('finalization')) return 'synthesis'
     if (trigger.startsWith('chapter-boundary') || trigger.startsWith('task-boundary')) return 'chapter'
     return 'checkpoint'
   }
@@ -2457,12 +3033,120 @@ export class Orchestrator {
     return 0
   }
 
+  /**
+   * The reasoning-effort strategy actually sent for one planner call.
+   *
+   * Mirrors the planner's own resolution without duplicating its send path:
+   * an explicit per-call mode wins, then the per-session settings store,
+   * then the legacy global. The record names what was sent (`'off'`, an
+   * explicit effort id, or omitted for the provider default), plus the
+   * purpose and session mode behind it, so two calls with different purposes
+   * never share one label. Read-only: session isolation is owned by the
+   * settings store, nothing here mutates shared state.
+   * @param sessionId - the session the call belongs to.
+   * @param op - the planning operation of this call.
+   * @returns the purpose, session mode, and the sent strategy.
+   */
+  private effortForCall(sessionId: string, op: string): { purpose: string; thinkingMode: string | undefined; sent: string } {
+    const purpose = purposeForOperation(op)
+    const thinkingMode = getSessionThinkingMode(sessionId)
+    let sent: string
+    if (thinkingMode !== undefined) {
+      const effort = resolveReasoningEffort(thinkingMode, purpose)
+      sent = effort === undefined ? '(omitted: provider default)' : effort
+    } else if (this.config.m2ReasoningEffort !== '') {
+      sent = this.config.m2ReasoningEffort
+    } else {
+      sent = '(omitted: provider default)'
+    }
+    return { purpose, thinkingMode, sent }
+  }
+
   private route(agent: any): { provider: string; model: string } | undefined {
     const selected = agent.model?.current?.()
     const provider = this.config.m2Provider !== '' ? this.config.m2Provider : (selected?.provider ?? agent.options?.provider)
     const model = this.config.m2Model !== '' ? this.config.m2Model : (selected?.model ?? agent.options?.model)
     if (typeof provider !== 'string' || typeof model !== 'string' || provider === '' || model === '') return undefined
     return { provider, model }
+  }
+
+  /**
+   * Resolve the routed model's context capacity from DSH, or report it unknown.
+   *
+   * DSH's `llm.resolveModelInfo(provider, model)` exposes
+   * `context.contextWindow` only when the adapter discloses it. There is no
+   * plugin fallback: an absent value stays `unknown` and the request is sent
+   * normally, because the model and DSH manage their own window.
+   * @param provider - routed provider id.
+   * @param model - routed model id.
+   * @returns `{ source: 'provider-metadata', contextWindow }` or `unknown`.
+   */
+  private async modelWindow(provider: string, model: string): Promise<ModelWindowInfo> {
+    const key = `${provider}\u0000${model}`
+    const cached = this.modelWindows.get(key)
+    if (cached !== undefined) return cached
+    let info: ModelWindowInfo = { source: 'unknown', contextWindow: null }
+    try {
+      const resolved = await this.ctx.llm?.resolveModelInfo?.(provider, model)
+      const value = resolved?.context?.contextWindow
+      if (Number.isInteger(value) && value > 0) info = { source: 'provider-metadata', contextWindow: value }
+    } catch {
+      // Capability lookup is optional. A failed lookup is "unknown", never a
+      // reason to block a request or to invent a window size.
+    }
+    this.modelWindows.set(key, info)
+    return info
+  }
+
+  /**
+   * Open one explicit new M2 context segment after a verifiable model-window
+   * rejection.
+   *
+   * Previous request objects are never mutated: only the plugin-side transcript
+   * is rebuilt from current state on the next loop pass. The rebuilt request
+   * carries the full goal, current plan and queue, pressure, repair feedback and
+   * (when applicable) the complete dedicated review instruction. The previously
+   * fetched history-detail body is dropped because the index keeps every record
+   * retrievable on demand with a stable ID and cursor.
+   * @param state - the agent state.
+   * @param turn - the turn whose request was rejected.
+   * @param detail - why the segment is opened and which call it belongs to.
+   * @param window - the resolved window metadata for the routed model.
+   */
+  private beginNewContextEpoch(state: AgentState, turn: TurnState,
+    detail: { reason: string; plannerCallId: string; trigger: string }, window: ModelWindowInfo): void {
+    const previous = turn.transcript
+    const previousEstimatedTokens = previous.reduce((total, message) => total + estimateTokens(textOf(message.content)), 0)
+    const epoch = (turn.contextEpoch ?? 0) + 1
+    turn.contextEpoch = epoch
+    turn.transcript = []
+    turn.transcriptReady = false
+    turn.historySentContext = undefined
+    turn.historyContext = undefined
+    // The observer's "since last mark" window was already consumed by the
+    // rejected request, but that text is current state, not history: the rebuilt
+    // segment must carry the whole delivered answer, not an empty delta.
+    turn.forceFullObservation = true
+    turn.contextEpochStart = true
+    turn.lastContextReset = {
+      reason: detail.reason, epoch, previousMessages: previous.length,
+      previousEstimatedTokens, window, at: Date.now(),
+    }
+    this.tracer.record(this.sid(state.agent), 'cog/m2-context-reset', {
+      turn: turn.turn,
+      epoch,
+      plannerCallId: detail.plannerCallId,
+      trigger: detail.trigger,
+      reason: detail.reason,
+      cause: 'context-window-overflow',
+      previousMessages: previous.length,
+      previousEstimatedTokens,
+      window,
+      modelManagedWindow: true,
+      cacheColdStartExpected: true,
+      priorMessagesMutated: false,
+      recovery: 'explicit new context segment from current goal, plan, pressure and pending instructions',
+    })
   }
 
   private async runPlanning(state: AgentState, turn: TurnState, trigger: string): Promise<void> {
@@ -2477,6 +3161,13 @@ export class Orchestrator {
     const op = this.planningOperation(trigger)
     const requestedGoalVersion = turn.goalVersion
     const requestSignal = AbortSignal.any([turn.lifecycle.signal, turn.goalLifecycle.signal])
+    // Context capacity comes from the routed model, not from the plugin. DSH
+    // exposes it through `llm.resolveModelInfo`; absence is reported as unknown
+    // and never replaced by a constant or a guessed window table.
+    const windowInfo = await this.modelWindow(route.provider, route.model)
+    turn.modelWindow = windowInfo
+    /** At most one explicit new context segment per planning call, only after a verifiable overflow. */
+    let overflowRecoveryUsed = false
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (turn.planRounds >= this.config.maxPlanRounds) return
       if (turn.terminal || state.turn !== turn) return
@@ -2489,11 +3180,17 @@ export class Orchestrator {
       // Captured for the diagnostic record: this is the exact value rendered
       // into the request, not a later recomputation.
       const requestPressure = turn.pressure
-      const indexText = historyIndex(state.cognitiveHistory ?? [], 0, Math.max(500, Math.floor(this.config.m2ContextTokenBudget * 0.15)))
+      // The index is a preview page only; the records stay addressable through
+      // history_offset / history_requests. No token estimate limits it.
+      const indexText = historyIndex(state.cognitiveHistory ?? [])
       const historyText = turn.historyContext ?? indexText
       const pressureText = '\n### Runtime current pressure (sole current authority; all older blocks are historical)\n' + turn.pressure.instruction + '\nInitial complexity: ' + turn.initialComplexity.level + '; remaining: ' + turn.remaining.level + '; score: ' + turn.pressure.score + '; ' + turn.pressure.signals.join('; ')
       const version = turn.planVersion
-      let messages = this.buildTranscript(state, turn, attempt === 0 ? trigger : `${trigger}:repair`, { historyText, pressureText })
+      let messages = this.buildTranscript(state, turn, attempt === 0 ? trigger : `${trigger}:repair`, { historyText, pressureText, window: windowInfo })
+      // Input size is measured for the diagnostic record only. It never limits,
+      // shortens or rebuilds a request: the routed model owns its window.
+      const requestInputChars = messages.reduce((total, message) => total + textOf(message?.content).length, 0)
+      const requestEstimatedTokens = messages.reduce((total, message) => total + estimateTokens(textOf(message?.content)), 0)
       // Repair retains the authoritative queue and unusable draft. The global
       // output allowance is unchanged; neither attempt has a plugin cap.
       // The revision this request carries. It becomes the *observed* revision
@@ -2503,6 +3200,21 @@ export class Orchestrator {
       const carriedChars = turn.observer.answer.length
       const carriedRevision = turn.answerRevision
       const carriedEpoch = turn.observationEpoch
+      // Cadence identity of the request being built: exactly what this request
+      // renders. It becomes the "last successful request" only after a usable
+      // reply; a failed call leaves the previous record untouched.
+      const carriedEvidenceSeq = turn.evidenceSeq
+      const carriedEvidenceState = turn.evidenceState
+      const carriedDecisionSeq = turn.decisionSeq
+      const carriedTokens = turn.observer.totalTokens
+      const cadenceRecord: CadenceRequestRecord = {
+        goalVersion: requestedGoalVersion,
+        planVersion: version,
+        answerRevision: carriedRevision,
+        evidenceSeq: carriedEvidenceSeq,
+        evidenceState: carriedEvidenceState,
+        decisionSeq: carriedDecisionSeq,
+      }
       const completedSnapshot = turn.activeIndex === undefined
         ? turn.chapters.find(task => task.status === 'COMPLETED' && task.completion === undefined)
           ?? turn.chapters[turn.completedCount - 1] : undefined
@@ -2548,6 +3260,10 @@ export class Orchestrator {
       })
       for (const [index, tool] of turn.tools.entries()) tool.deliveredToM2 = evidenceState[index]?.delivered === true
       const toolRefs = turn.tools.filter(tool => tool.deliveredToM2).length
+      // Per-call effort strategy actually sent for this request (§4.2):
+      // purpose + session mode + resolved value, never a global label reused
+      // across calls with different purposes.
+      const callEffort = this.effortForCall(String(state.agent.id ?? ''), op)
       this.tracer.record(this.sid(state.agent), 'cog/pressure', {
         turn: turn.turn,
         pressure: turn.pressure,
@@ -2564,7 +3280,9 @@ export class Orchestrator {
         op,
         provider: route.provider,
         model: route.model,
-        reasoningEffort: this.config.m2ReasoningEffort === '' ? '(provider default)' : this.config.m2ReasoningEffort,
+        reasoningEffort: callEffort.sent,
+        effortPurpose: callEffort.purpose,
+        effortThinkingMode: callEffort.thinkingMode ?? null,
         systemChars: this.config.creativePlan ? plannerSystemPrompt(this.config).length : FIXED_PLAN_PROMPT.length,
         messages: messages.length,
         tools: 0,
@@ -2582,6 +3300,11 @@ export class Orchestrator {
         contextHash: turn.contextStats?.tailHash ?? null,
         includesLatestOutput,
         toolRefs,
+        window: windowInfo,
+        contextEpoch: turn.contextEpoch ?? 0,
+        inputChars: requestInputChars,
+        estimatedInputTokens: requestEstimatedTokens,
+        estimation: 'estimateTokens heuristic (UTF-16 code units / 4); display-only, never a request limit',
       })
       if (this.config.diagnosticTrace) {
         const system = this.config.creativePlan ? plannerSystemPrompt(this.config) : FIXED_PLAN_PROMPT
@@ -2607,10 +3330,14 @@ export class Orchestrator {
             transcriptMessages: turn.transcript.length,
             sentMessages: messages.length,
             droppedHistory: turn.contextStats?.droppedMessages ?? 0,
-            omittedReasons: (turn.contextStats?.droppedMessages ?? 0) > 0
-              ? ['explicit context-budget epoch reset; prior request messages were not modified'] : [],
-            sentTokens: messages.reduce((total, message) => total + estimateTokens(textOf(message?.content)), 0),
-            budgetTokens: this.config.m2ContextTokenBudget,
+            contextResetReason: turn.contextStats?.contextResetReason ?? null,
+            sentChars: requestInputChars,
+            sentInputTokens: requestEstimatedTokens,
+            estimation: 'estimateTokens heuristic (UTF-16 code units / 4); display-only, never used to shorten a request',
+            modelWindow: windowInfo,
+            windowSource: windowInfo.source,
+            windowValue: windowInfo.contextWindow,
+            contextEpoch: turn.contextEpoch ?? 0,
             overlappedWithM1: turn.activeIndex !== undefined,
             activeSegmentElapsedMs: turn.segment === undefined ? null : Date.now() - turn.segment.startedAt,
           },
@@ -2625,6 +3352,10 @@ export class Orchestrator {
           evidence: evidenceState,
         })
       }
+      // Published for overlap decisions: while this call is in flight, a routine
+      // trigger is compared against what this request already carries. Cleared
+      // as soon as the reply lands, whether it succeeded or not.
+      turn.planningRequestInFlight = cadenceRecord
       const reply = await this.planner.plan({
         messages,
         system: this.config.creativePlan ? plannerSystemPrompt(this.config) : FIXED_PLAN_PROMPT,
@@ -2633,11 +3364,14 @@ export class Orchestrator {
         signal: requestSignal,
         sessionId: String(state.agent.id ?? ''),
         op,
+        purpose: purposeForOperation(op),
         // No plugin output cap: inherit the global model setting.
       })
+      turn.planningRequestInFlight = undefined
       const observedReply = reply.ok ? reply.reply : reply.partial
       this.tracer.record(this.sid(state.agent), 'cog/m2-outcome', { turn: turn.turn, plannerCallId,
         ok: reply.ok, reason: reply.ok ? undefined : reply.reason, finish: observedReply.finish,
+        failure: reply.ok ? null : reply.failure,
         latencyMs: observedReply.latencyMs, usage: observedReply.usage,
         // Successful current replies retain raw once in cog/planner below.
         raw: this.config.diagnosticTrace && (!reply.ok || state.turn !== turn || turn.terminal
@@ -2669,9 +3403,48 @@ export class Orchestrator {
       }
       if (!reply.ok) {
         turn.metrics.plannerFailures += 1
-        this.tracer.record(this.sid(state.agent), 'cog/planner-failed', { turn: turn.turn, plannerCallId, trigger, reason: reply.reason, planVersion: turn.planVersion, op, outputLimit: 'global-model-configuration' })
+        // Old or test-double outcomes may omit the structured failure; never let
+        // that turn an unclassified failure into an overflow recovery.
+        const failure: PlanFailure = reply.failure ?? { kind: 'unknown', code: undefined, message: reply.reason }
+        // Only a verifiable model-window rejection may open an explicit new M2
+        // context segment. Connection failures, timeouts, cancellation, output
+        // truncation and protocol errors keep their own paths and are never
+        // retried as an overflow.
+        if (failure.kind === 'context-overflow' && !overflowRecoveryUsed
+          && turn.planRounds < this.config.maxPlanRounds && state.turn === turn && !turn.terminal) {
+          overflowRecoveryUsed = true
+          this.beginNewContextEpoch(state, turn, {
+            reason: 'verified model context-window rejection (' + (failure.code ?? 'CONTEXT_WINDOW_EXCEEDED') + ')',
+            plannerCallId,
+            trigger,
+          }, windowInfo)
+          // Same planning attempt, one recovery request. The old request object
+          // stays untouched; the new transcript is built from current state.
+          attempt -= 1
+          continue
+        }
+        const limited = overflowRecoveryUsed && failure.kind === 'context-overflow'
+        if (limited) {
+          this.tracer.record(this.sid(state.agent), 'cog/m2-context-limited', {
+            turn: turn.turn, plannerCallId, trigger, op,
+            reason: 'context window still exceeded after one explicit context-segment recovery',
+            window: windowInfo, epoch: turn.contextEpoch ?? 0,
+            priorMessagesMutated: false,
+          })
+        }
+        this.tracer.record(this.sid(state.agent), 'cog/planner-failed', {
+          turn: turn.turn, plannerCallId, trigger, reason: reply.reason,
+          failure, recovery: limited ? 'exhausted' : 'not-applicable',
+          planVersion: turn.planVersion, op, outputLimit: 'global-model-configuration',
+          window: windowInfo,
+        })
         return
       }
+      // The request really reached the planner and produced a usable reply:
+      // this is the only point where its versions/evidence become "observed".
+      // A failed attempt above returns without touching the record or the
+      // wake watermark, so the next cadence check compares against reality.
+      this.notePlanningRequestAnswered(turn, cadenceRecord, carriedTokens)
       const answered = reply.reply
       turn.metrics.plannerLatencyMs.push(answered.latencyMs)
       const raw = this.config.diagnosticTrace
@@ -2691,6 +3464,8 @@ export class Orchestrator {
         cacheReadTokens: answered.usage.cacheReadTokens,
         planVersion: turn.planVersion,
         planningRound: turn.planRounds,
+        cadenceFingerprint: planningFingerprint(cadenceRecord),
+        carriedEvidenceSeq,
         carriedRevision,
         observedRevision: turn.answerRevision,
         behind: turn.answerRevision - carriedRevision,
@@ -2741,11 +3516,13 @@ export class Orchestrator {
           if (ids.length) turn.historyDetailIds = ids
           turn.retrievedHistory = [...new Set([...(turn.retrievedHistory ?? []), ...ids])]
           turn.historyPage = parsed.decision.historyOffset ?? turn.historyPage ?? 0
-          const page = historyDetailPage(records, ids, detailOffset, Math.floor(this.config.m2ContextTokenBudget * 0.36))
+          // On-demand read: returns the requested records themselves. Completeness
+          // and any remaining cursor come from the reply; no token budget applies.
+          const page = historyDetailPage(records, ids, detailOffset)
           if (ids.length) turn.historyDetailNext = page.next
           const details = page.text
           if (ids.length > 0) turn.historyPending = !page.complete
-          turn.historyContext = ids.length ? page.text : historyIndex(records, turn.historyPage, Math.max(500, Math.floor(this.config.m2ContextTokenBudget * 0.3)))
+          turn.historyContext = ids.length ? page.text : historyIndex(records, turn.historyPage)
           turn.historyExchanges = (turn.historyExchanges ?? 0) + 1
           this.tracer.record(this.sid(state.agent), 'cog/history-retrieval', { turn: turn.turn, requested, fresh,
             detailChars: details.length, extraRoundTrips: turn.historyExchanges, offset: parsed.decision.historyOffset ?? null })
@@ -2796,6 +3573,8 @@ export class Orchestrator {
           operations: parsed.decision.operations ?? [],
           completion: parsed.decision.completion ?? null,
           completions: parsed.decision.completions ?? null,
+          globalStage: parsed.decision.globalStage ?? null,
+          divergenceReview: parsed.decision.divergenceReview?.action ?? null,
           remaining: parsed.decision.remainingComplexity ?? null,
           reopen: parsed.decision.reopen ?? null,
           reason: parsed.decision.reason,
@@ -2804,6 +3583,17 @@ export class Orchestrator {
         if (rejectedAssessment !== undefined) {
           turn.planningFeedback = rejectedAssessment
           turn.plannerObservedRevision = -1
+        }
+        // B3: a single-point task may request the dedicated review through a
+        // plan revision. Idle-only for the current goal, at most once: any
+        // later request finds the review no longer idle and is ignored.
+        if (parsed.decision.requestReview === true && state.turn === turn && !turn.terminal && !turn.finalRequested
+          && turn.divergenceReview.goalVersion === turn.goalVersion && turn.divergenceReview.status === 'idle') {
+          turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'pending', reason: 'M2 requested review via plan revision' }
+          this.tracer.record(this.sid(state.agent), 'cog/divergence-review', { turn: turn.turn,
+            trigger: 'request_review', status: 'pending',
+            goalVersion: turn.goalVersion, planVersion: turn.planVersion })
+          void this.triggerPlanning(state, turn, 'divergence-review')
         }
         return
       }
@@ -2830,6 +3620,23 @@ export class Orchestrator {
         })]
       }
     }
+    if (trigger.startsWith('divergence-review') && state.turn === turn && !turn.terminal
+      && turn.divergenceReview.goalVersion === turn.goalVersion && turn.divergenceReview.status === 'pending') {
+      // Bounded repair exhausted (timeout, empty reply, or two invalid
+      // verdicts): record limited and continue necessary work with a stated
+      // boundary. Never mark it passed, and a late reply arriving afterwards
+      // never rewrites the released decision.
+      turn.divergenceReview = {
+        goalVersion: turn.goalVersion, status: 'limited',
+        reviewedPlanVersion: turn.planVersion, reviewedAnswerRevision: turn.answerRevision,
+        reason: 'divergence review timed out or failed validation within the bounded repair',
+      }
+      this.setAnswerStage(turn, 'synthesis', this.sid(state.agent), 'divergence review limited after bounded repair')
+      this.tracer.record(this.sid(state.agent), 'cog/divergence-review', {
+        turn: turn.turn, status: 'limited', trigger,
+        goalVersion: turn.goalVersion, planVersion: turn.planVersion,
+      })
+    }
   }
 
   private applyDecision(turn: TurnState, decision: PlanningDecision, trigger: string, sid: string): void {
@@ -2846,13 +3653,20 @@ export class Orchestrator {
       })
       return
     }
+    // Cadence baseline, captured before any merge mutates the turn. A KEEP that
+    // restates the current shared state or remaining complexity is a zero-value
+    // round; one that adds facts, decisions, findings or a real complexity
+    // revision is not. Only snapshot the two fields the decision actually
+    // touches, so a bare KEEP pays nothing.
+    const cadenceBaseline = this.cadenceDecisionBaseline(turn, decision)
+    const decisionIncrement = hasDecisionIncrement(decision, cadenceBaseline)
     const convergenceRejected: string[] = []
     if (turn.forcedConvergence) {
       if (decision.searchRequests?.length) { convergenceRejected.push('search_requests: new research is forbidden'); decision.searchRequests = [] }
       if (decision.reopen !== undefined) { convergenceRejected.push('reopen: new exploration is forbidden'); decision.reopen = undefined }
       const permitted = (task: Chapter): boolean => {
         const old = turn.chapters.find(item => item.id === task.id)
-        const merged = old === undefined ? task : { ...old, ...Object.fromEntries(Object.entries(task).filter(([key]) => task.updateFields === undefined || task.updateFields.includes(key as any))) } as Chapter
+        const merged = this.mergeQueueTask(turn, task)
         if (this.convergenceTask(merged) || merged.status === 'CANCELLED') return true
         if (old !== undefined && !this.convergenceTask(old) && !['COMMITTED', 'RUNNING'].includes(task.status)) return true
         convergenceRejected.push(task.id + ': HIGH pressure forbids adding, approving or expanding divergent work; cancel, narrow, or convert to CONVERGE/FINALIZE using existing knowledge')
@@ -2864,7 +3678,7 @@ export class Orchestrator {
         if (['APPROVE', 'UNLOCK'].includes(operation.op)) {
           const old = turn.chapters.find(task => task.id === operation.taskId)
           const patch = decision.chapters?.find(task => task.id === operation.taskId)
-          if (old !== undefined && !this.convergenceTask(patch === undefined ? old : { ...old, ...patch })) {
+          if (old !== undefined && !this.convergenceTask(patch === undefined ? old : this.mergeQueueTask(turn, patch))) {
             convergenceRejected.push(operation.op + ' ' + operation.taskId + ': convert to convergence before approval'); return false
           }
         }
@@ -2888,6 +3702,70 @@ export class Orchestrator {
       })
       return
     }
+    // FINALIZE writes the synthesis task; FINAL ends the turn. The two never
+    // share semantics: the FINALIZE alias reaches this switch as final=true
+    // only through the parser alias, so without an explicit FINAL it is
+    // reinterpreted as synthesis work, never as terminal authority.
+    if (this.rawDecisionName(decision.raw) === 'FINALIZE' && !this.rawHasExplicitFinal(decision.raw)) {
+      decision.final = false
+      if (decision.gate === 'FINAL') decision.gate = 'OPEN'
+      if (decision.kind === 'FINAL') decision.kind = 'CONVERGE'
+      if (!(decision.chapters ?? []).some(task => task.strategy === 'FINALIZE')) {
+        const objective = decision.reason.trim() === ''
+          ? 'Integrate the established findings into one supported judgment with its conditions and key open items.'
+          : decision.reason.trim()
+        decision.chapters = [...(decision.chapters ?? []), {
+          id: this.uniqueTaskId(turn, `F${turn.completedCount + 1}`),
+          title: 'Integrate the established findings',
+          objective,
+          strategy: 'FINALIZE' as const,
+          status: 'COMMITTED' as const,
+          origin: turn.planVersion + 1,
+          direction: 'FINALIZE' as const,
+          expectedOutput: 'a unified judgment with conditions and key open items, not a recap',
+          presentationMode: 'continue' as const,
+          blueprint: {
+            questions: [objective],
+            dimensions: [],
+            research: [],
+            required: ['the unified judgment and the conditions under which it changes'],
+            expected: ['one choice M1 can be held to'],
+            avoid: ['restating the whole answer', 'a closing gap list'],
+            completion: ['the judgment, its conditions and key open items are on the page'],
+            previous: 'the chapters delivered so far',
+            next: '',
+          },
+          blueprintFrom: 'derived' as const,
+        }]
+        this.tracer.record(sid, 'cog/finalize-materialized', {
+          turn: turn.turn, trigger, reason: 'FINALIZE names synthesis work, not termination',
+        })
+      }
+    }
+    if (this.deliveryRestricted(turn) && !turn.forcedConvergence) {
+      // Past delivery only substantive changes may run: new evidence that
+      // overturns a key assumption, a goal change (which already restarted the
+      // stage), or a named missing delivery requirement. Optional expansion
+      // never reopens a delivered turn; an accepted FINAL stays terminal.
+      const deliveryRejected: string[] = []
+      if (decision.searchRequests?.length) { deliveryRejected.push('search_requests: no new research past delivery'); decision.searchRequests = [] }
+      if (decision.reopen !== undefined && decision.reopen.evidence.trim() === '') {
+        deliveryRejected.push('reopen: past delivery only with new evidence'); decision.reopen = undefined
+      }
+      const permittedDelivery = (task: Chapter): boolean => {
+        const old = turn.chapters.find(item => item.id === task.id)
+        const merged = this.mergeQueueTask(turn, task)
+        if (this.convergenceTask(merged) || merged.status === 'CANCELLED') return true
+        if (old !== undefined && !this.convergenceTask(old) && !['COMMITTED', 'RUNNING'].includes(task.status)) return true
+        deliveryRejected.push(task.id + ': past delivery only restricted correction of a named gap is admitted')
+        return false
+      }
+      decision.chapters = (decision.chapters ?? []).filter(permittedDelivery)
+      if (deliveryRejected.length) {
+        turn.planningFeedback = (turn.planningFeedback === undefined ? '' : turn.planningFeedback + '; ') + deliveryRejected.join('; ')
+        this.tracer.record(sid, 'cog/delivery-restricted', { turn: turn.turn, rejected: deliveryRejected })
+      }
+    }
     // A decision that names an older plan version was reasoned about a plan
     // that no longer exists. Applying it would silently undo a newer decision.
     // A pure completion judgment (FINAL with no queue patch) does not modify
@@ -2903,6 +3781,43 @@ export class Orchestrator {
         kind: decision.kind,
       })
       return
+    }
+    // Dedicated divergence review (§3.2–§3.4): exactly one per goal. The
+    // parser already resolved the protocol object; runtime validation binds it
+    // to the current goal, real assessed tasks, versions and pressure. The same
+    // semantics are never re-parsed from the raw reply.
+    const review = decision.divergenceReview
+    const isDivergenceCall = trigger.startsWith('divergence-review')
+    let divergenceAction: 'EXPAND' | 'COVERED' | 'NO_GAIN' | 'BLOCKED' | undefined
+    if (isDivergenceCall && review === undefined) {
+      // A dedicated call must answer the review question. A bare KEEP, a bare
+      // FINAL, or new work without a disposition is not a review verdict.
+      turn.planningFeedback = 'divergence-review requires a divergence_review disposition (EXPAND/COVERED/NO_GAIN/BLOCKED); a bare KEEP or bare FINAL is not a review verdict and a late reply never rewrites a released decision.'
+      turn.plannerObservedRevision = -1
+      this.tracer.record(sid, 'cog/divergence-review', { turn: turn.turn, status: turn.divergenceReview.status, ok: false, reason: 'missing divergence_review on a dedicated call' })
+      return
+    }
+    if (review !== undefined) {
+      if (turn.divergenceReview.goalVersion === turn.goalVersion
+        && (turn.divergenceReview.status === 'resolved' || turn.divergenceReview.status === 'limited')) {
+        this.tracer.record(sid, 'cog/divergence-review', { turn: turn.turn, status: turn.divergenceReview.status, action: turn.divergenceReview.action, note: 'duplicate review reply ignored' })
+      } else {
+        const validated = this.validateDivergenceReview(turn, review, decision, sid)
+        if (!validated.ok) {
+          turn.planningFeedback = `divergence_review rejected: ${validated.reason}. Preserve the approved queue and strategic objectives; return only the missing valid incremental decision as ONE JSON object. A protocol failure is not evidence that exploration is complete.`
+          turn.plannerObservedRevision = -1
+          return
+        }
+        divergenceAction = validated.action
+      }
+    }
+    // Echo M2's parsed global-stage proposal alongside the runtime's own stage.
+    // This is a status field only; it carries no query, URL or prose.
+    if (decision.globalStage !== undefined) {
+      turn.proposedGlobalStage = decision.globalStage
+      this.tracer.record(sid, 'cog/global-stage', {
+        turn: turn.turn, trigger, runtime: turn.answerStage, proposed: decision.globalStage,
+      })
     }
     turn.decisionBaseline = JSON.stringify([turn.planVersion, turn.chapters.length, turn.supplements, turn.reopenings.snapshot().total, turn.finalRequested])
     if (decision.strategicPlan !== undefined && turn.strategicPlan !== undefined && turn.strategicGoalVersion === turn.goalVersion) {
@@ -2953,6 +3868,20 @@ export class Orchestrator {
       return
     }
     const operations = decision.operations ?? []
+    // Parser field corrections stay observable: a mis-filed `direction:
+    // DELIVERY` is repaired into `expression_intent` by the protocol layer, and
+    // the reason is reported on the next request and in the trace instead of
+    // being silently swallowed.
+    const normalizedNotes = normalizationNotes([
+      ...(decision.chapters ?? []),
+      ...operations.flatMap(op => op.op === 'INSERT' ? [op.task] : []),
+    ])
+    if (normalizedNotes.length > 0) {
+      this.tracer.record(sid, 'cog/plan-normalization', {
+        turn: turn.turn, trigger, notes: normalizedNotes,
+        planVersion: turn.planVersion,
+      })
+    }
     if ((operations.some(op => op.op === 'REMOVE' || op.op === 'INVALIDATE') || proposed.some(task => task.status === 'CANCELLED')) && decision.reason.trim() === '') {
       turn.planningFeedback = 'Task cancellation requires an explicit reason; the previous queue was retained.'
       turn.plannerObservedRevision = -1
@@ -2976,7 +3905,8 @@ export class Orchestrator {
       this.tracer.record(sid, 'cog/queue-rejected', { turn: turn.turn, reason: turn.planningFeedback })
       return
     }
-    turn.planningFeedback = convergenceRejected.length ? convergenceRejected.join('; ') : undefined
+    turn.planningFeedback = [...convergenceRejected, ...normalizedNotes.map(note => `Normalized planner field — ${note}`)]
+      .join('; ') || undefined
     if (transaction.changed) {
       const activeId = turn.activeIndex === undefined ? undefined : turn.chapters[turn.activeIndex]?.id
       turn.chapters = transaction.chapters.map(task => task.status === 'CANCELLED' && turn.chapters.find(old => old.id === task.id)?.status !== 'CANCELLED'
@@ -3246,6 +4176,7 @@ export class Orchestrator {
         turn.finalRequested = false
         turn.gate = 'OPEN'
         turn.decisionSeq += 1
+        turn.lastPlanningIncrement = true
         this.recordApplied(turn, decision, sid, 'supplement')
         return
       }
@@ -3293,6 +4224,55 @@ export class Orchestrator {
     turn.metrics.decisions.push(decision.kind)
     if (this.config.debug) this.log('planner[%s] %s: %s', trigger, decision.kind, oneLine(decision.reason, 160))
     if (decision.cognition !== undefined) mergeCognition(turn.cognition, decision.cognition)
+    if (divergenceAction !== undefined && review !== undefined) {
+      this.applyDivergenceResult(turn, divergenceAction, review, decision, sid)
+      if (decision.final && isDivergenceCall) {
+        // The review and the termination are two separate decisions: the
+        // review is recorded here, and a fresh FINAL must follow on the
+        // latest state. A deferred FINAL is never replayed.
+        decision.final = false
+        if (decision.gate === 'FINAL') decision.gate = 'OPEN'
+        turn.planningFeedback = (turn.planningFeedback === undefined ? '' : turn.planningFeedback + '; ') + 'divergence review recorded; return a fresh FINAL separately without new chapters.'
+        this.tracer.record(sid, 'cog/final-deferred', { turn: turn.turn, reason: 'FINAL arrived on the review call; review recorded, termination needs a fresh decision' })
+      }
+    } else if (review === undefined && this.isSynthesisIntent(decision) && this.needsDivergenceReview(turn)) {
+      // A delivery task may be PLANNED ahead; execution and the global close
+      // may not. Only an explicit entry into global synthesis (or an explicit
+      // terminal FINAL) registers the review here. A merely pre-scheduled
+      // delivery task records its intent and waits: the gate/admission path
+      // runs the same review check when that task is actually next to execute.
+      const enteringNow = decision.globalStage === 'synthesis'
+        || decision.globalStage === 'delivery' || decision.final
+      const plannedDelivery = [
+        ...(decision.chapters ?? []),
+        ...(decision.operations ?? []).flatMap(operation => operation.op === 'INSERT' ? [operation.task] : []),
+      ].filter(task => this.isSynthesisChapter(task))
+      if (enteringNow) {
+        // First synthesis intent before any review: hold the global close and
+        // ask the dedicated question. Queued work is preserved; admission and
+        // FINAL acceptance are what wait (see gate and the FINAL path below).
+        turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'pending', reason: 'first synthesis intent before review' }
+        turn.planningFeedback = (turn.planningFeedback === undefined ? '' : turn.planningFeedback + '; ') + 'divergence review required before global synthesis: return a divergence_review disposition (EXPAND/COVERED/NO_GAIN/BLOCKED) with candidate, impact, basis and refs; ordinary synthesis waits.'
+        this.tracer.record(sid, 'cog/divergence-review', {
+          turn: turn.turn, status: 'pending', trigger,
+          goalVersion: turn.goalVersion, planVersion: turn.planVersion,
+        })
+      } else if (plannedDelivery.length > 0) {
+        this.tracer.record(sid, 'cog/synthesis-intent', {
+          turn: turn.turn, trigger, status: 'registered', deferred: true,
+          tasks: plannedDelivery.map(task => task.id),
+          reason: 'delivery work is planned only; the review runs before the first delivery task executes',
+        })
+      }
+    }
+    // Diagnostic only: raw JSON wording never decides admission. The parsed
+    // intent/global-stage fields above are the single authority.
+    if (!this.isSynthesisIntent(decision) && this.rawHasDeliveryIntent(decision.raw)) {
+      this.tracer.record(sid, 'cog/plan-normalization', {
+        turn: turn.turn, trigger,
+        note: 'raw delivery wording was not a parsed delivery intent; admission follows the parsed fields',
+      })
+    }
     const planned = decision.chapters !== undefined && decision.chapters.length > 0
     if (decision.final && planned) {
       // A FINAL bundled with new tasks is not a terminal decision: execute the
@@ -3302,6 +4282,21 @@ export class Orchestrator {
         reason: 'FINAL arrived with new tasks; not terminal', tasks: (decision.chapters ?? []).map(task => task.id) })
     }
     if (decision.final && !planned) {
+      // A deferred FINAL is never replayed: while the review is pending or
+      // its supplement is undelivered, the turn keeps working and a fresh
+      // FINAL must be decided on the latest state afterwards.
+      if (this.needsDivergenceReview(turn)
+        || turn.divergenceReview.status === 'pending'
+        || turn.divergenceReview.status === 'waiting_task') {
+        if (turn.divergenceReview.status === 'idle') {
+          turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'pending', reason: 'FINAL before review' }
+        }
+        turn.finalRequested = false
+        turn.planningFeedback = 'FINAL deferred: the dedicated divergence review is not yet resolved. Return a divergence_review disposition first; do not replay this FINAL.'
+        this.tracer.record(sid, 'cog/final-rejected', { turn: turn.turn, trigger, reason: 'divergence review unresolved', status: turn.divergenceReview.status })
+        this.tracer.record(sid, 'cog/final-deferred', { turn: turn.turn, reason: turn.planningFeedback })
+        return
+      }
       const unfinished = turn.chapters.filter(task => ['COMMITTED', 'TENTATIVE', 'RUNNING', 'LOCKED'].includes(task.status))
       if (unfinished.length > 0) {
         turn.finalRequested = false
@@ -3392,14 +4387,17 @@ export class Orchestrator {
         turn.finalRequested = false
         turn.gate = 'OPEN'
         turn.decisionSeq += 1
+        turn.lastPlanningIncrement = true
         this.recordApplied(turn, decision, sid, 'evidence-before-final')
         return
       }
       turn.finalRequested = true
       turn.finalAuthority = 'm2'
+      this.setAnswerStage(turn, 'delivery', sid, 'M2 FINAL accepted')
       this.cancelPendingSearches(turn, 'FINAL accepted: queued searches are no longer needed', sid)
       turn.gate = 'FINAL'
       turn.decisionSeq += 1
+      turn.lastPlanningIncrement = true
       this.recordApplied(turn, decision, sid, 'final')
       this.log('planner authorized the final answer')
       return
@@ -3407,8 +4405,18 @@ export class Orchestrator {
     if (planned) {
       // Already committed in one graph-validated transaction below.
       turn.consecutiveKeeps = 0;
+      turn.lastPlanningIncrement = true
     } else if (decision.kind === 'KEEP_PLAN') {
-      turn.consecutiveKeeps += 1
+      // Only a KEEP with no substantive increment is an idle round. A KEEP that
+      // carried tasks, queue operations, an assessment, search/history
+      // requests, a review, FINAL, or a real shared-state/complexity edit moved
+      // the turn and must not deepen the backoff.
+      if (decisionIncrement) {
+        turn.consecutiveKeeps = 0
+      } else {
+        turn.consecutiveKeeps += 1
+      }
+      turn.lastPlanningIncrement = decisionIncrement
     } else if (decision.kind === 'REQUEST_SUMMARY' || decision.kind === 'VERIFY' || decision.kind === 'REDIRECT' || decision.kind === 'CONVERGE') {
       // A decision that names a cognitive move without listing chapters still
       // changes execution: it becomes one committed part of that kind.
@@ -3421,6 +4429,7 @@ export class Orchestrator {
         .some(chapter => chapter.strategy === strategy && !['COMPLETED', 'CANCELLED'].includes(chapter.status))
       if (pending) {
         turn.consecutiveKeeps += 1
+        turn.lastPlanningIncrement = false
         this.tracer.record(sid, 'cog/decision-dedup', {
           turn: turn.turn,
           trigger,
@@ -3431,6 +4440,7 @@ export class Orchestrator {
         turn.decisionSeq += 1
         return
       }
+      turn.lastPlanningIncrement = decisionIncrement
       const forced: Chapter = {
         id: this.uniqueTaskId(turn, `M${turn.completedCount + 1}`),
         title: strategy === 'SUMMARIZE' ? 'Consolidate what has been established' : `Planner-directed ${strategy.toLowerCase()} pass`,
@@ -3480,6 +4490,11 @@ export class Orchestrator {
       }
     }
     turn.gate = decision.final ? 'OPEN' : decision.gate
+    // Every non-KEEP path that reaches here changed something (plan version,
+    // queue, complexity, objectives or locks), so it is a real increment even
+    // when the decision did not list chapters. A KEEP keeps the increment that
+    // the backoff branch just computed.
+    if (decision.kind !== 'KEEP_PLAN' && !planned) turn.lastPlanningIncrement = true
     turn.decisionSeq += 1
     // One trajectory line per applied decision: the next checkpoint can then
     // say what changed and why, without replaying the pruned transcript.
@@ -3637,12 +4652,14 @@ export class Orchestrator {
       // cognitive history index (prior-turn summaries) — so the level verdict is
       // informed by the same information. Built read-only: it never touches
       // turn.transcript, and there is no history-detail retrieval round-trip here.
-      const budget = this.config.m2ContextTokenBudget
+      // The index is a preview page with a stable continue cursor; no token
+      // budget shortens the goal or the index.
       const records = state.cognitiveHistory ?? []
-      const indexText = records.length > 0 ? historyIndex(records, 0, Math.max(500, Math.floor(budget * 0.15))) : ''
-      const contextText = goalBlock(turn.goal, turn.goalVersion)
+      const indexText = records.length > 0 ? historyIndex(records) : ''
+      const context = goalBlock(turn.goal, turn.goalVersion)
         + (indexText !== '' ? '\n\n### Cognitive history index (prior turns, summary only)\n' + indexText : '')
-      const context = this.fitText(contextText, Math.floor(budget * 0.5))
+      const windowInfo = await this.modelWindow(route.provider, route.model)
+      turn.modelWindow = windowInfo
       // A short message ("继续", "详细说说") means nothing on its own; whenever a
       // previous answer exists, tell the classifier what this one may continue.
       const prev = state.history[state.history.length - 1]
@@ -3655,6 +4672,8 @@ export class Orchestrator {
         historyRecords: records.length,
         historyIndexChars: indexText.length,
         continuation: continuation !== undefined,
+        window: windowInfo,
+        estimation: 'estimateTokens heuristic (UTF-16 code units / 4); display-only',
       })
       const reply = await this.planner.plan({
         messages: [
@@ -3679,6 +4698,7 @@ export class Orchestrator {
         reason: reply.ok ? undefined : reply.reason,
         latencyMs: observed.latencyMs,
         usage: observed.usage,
+        effortSent: this.effortForCall(String(state.agent.id ?? ''), 'classify').sent,
         raw: this.config.diagnosticTrace ? observed.text : undefined,
       })
     }
@@ -3759,9 +4779,35 @@ export class Orchestrator {
     }
   }
 
-  /** Stable character reference, independent of dynamic complexity. */
-  private lengthBudgetFor(assessment: ComplexityAssessment): number {
-    return this.config.answerBudgetChars
+  /**
+   * Capture the validated pressure config once per turn (§4.3).
+   *
+   * A session `answerBudgetChars` override wins; otherwise the global config
+   * applies. A fresh object every call: the turn owns its snapshot and later
+   * config changes (or another session's settings) can never leak into it.
+   * @param sessionId - owning session, when known.
+   * @returns the per-turn pressure snapshot.
+   */
+  private snapshotPressureConfig(sessionId?: string): PressureSnapshot {
+    const override = sessionId === undefined || sessionId === '' || sessionId === 'unknown'
+      ? undefined
+      : getSessionSettings(sessionId).answerBudgetChars
+    return {
+      outputBudget: override ?? this.config.answerBudgetChars,
+      referenceTasks: this.config.pressureReferenceTasks,
+      referenceMs: this.config.pressureReferenceMs,
+      weights: [this.config.pressureLengthWeight, this.config.pressureTaskWeight, this.config.pressureTimeWeight],
+      thresholds: [
+        [this.config.pressureL1Medium, this.config.pressureL1High],
+        [this.config.pressureL2Medium, this.config.pressureL2High],
+        [this.config.pressureL3Medium, this.config.pressureL3High],
+      ],
+    }
+  }
+
+  /** Stable character reference for one turn: the turn snapshot, never the live config. */
+  private lengthBudgetFor(turn: TurnState): number {
+    return turn.pressureSnapshot.outputBudget
   }
 
   /** Existing direction/strategy fields determine convergence admission; titles are never classified. */
@@ -3773,6 +4819,371 @@ export class Orchestrator {
     return ['CONVERGE', 'FINALIZE'].includes(chapter.direction ?? '')
       || ['SUMMARIZE', 'CONVERGE', 'FINALIZE', 'REVIEW'].includes(chapter.strategy)
   }
+
+  /**
+   * Merge one proposed task update onto the stored queue through the queue
+   * layer's own patch rule.
+   *
+   * The pressure and post-delivery admission checks need exactly the same
+   * "usable, explicitly assigned value only" semantics as the atomic queue
+   * transaction: an absent or misspelled enum must not erase a legal stored
+   * direction/expression intent, and a repaired direction is only a fallback.
+   * Reusing `updateTaskQueue` here keeps one rule instead of a second,
+   * slightly different merge in the admission filters.
+   * @param turn - the turn whose stored queue owns the history.
+   * @param task - one proposed task (partial updates include `updateFields`).
+   * @returns the merged task, or the proposal when there is nothing to merge.
+   */
+  private mergeQueueTask(turn: TurnState, task: Chapter): Chapter {
+    const old = turn.chapters.find(item => item.id === task.id)
+    if (old === undefined) return task
+    const merged = updateTaskQueue([old], [task], [], turn.planVersion + 1).chapters[0]
+    return merged ?? task
+  }
+
+  // ------------------------------------------ divergence review (§3.2–§3.4)
+
+  /**
+   * Move the whole-answer progress and trace it. Transitions only move
+   * forward except a goal change, which restarts at research.
+   */
+  private setAnswerStage(turn: TurnState, stage: AnswerStage, sid: string, why: string): void {
+    if (turn.answerStage === stage) return
+    const order: AnswerStage[] = ['research', 'synthesis', 'delivery', 'closed']
+    if (order.indexOf(stage) < order.indexOf(turn.answerStage) && stage !== 'research') return
+    const from = turn.answerStage
+    turn.answerStage = stage
+    this.tracer.record(sid, 'cog/answer-stage', {
+      turn: turn.turn, from, to: stage, why,
+      goalVersion: turn.goalVersion, planVersion: turn.planVersion,
+    })
+  }
+
+  /** Whether an explicit user-requested comparison still lacks an assessed delivery. */
+  private explicitComparisonUnmet(turn: TurnState): boolean {
+    if (!explicitComparisonRequested(turn.goal)) return false
+    const compared = turn.chapters.some(task => task.status === 'COMPLETED'
+      && task.completion?.status === 'satisfied'
+      && ['CONVERGE', 'FINALIZE'].includes(task.strategy))
+    const assessedDivergence = turn.strategicPlan?.phases.some(phase => phase.direction === 'DIVERGE'
+      && phase.status === 'DONE' && phase.outcomes.length > 0) ?? false
+    return !compared && !assessedDivergence
+  }
+
+  /**
+   * Whether this goal needs the dedicated pre-synthesis review.
+   *
+   * Narrow by design: open opinion questions and explicit comparisons that
+   * choose between paths. Single-fact extractions, rewrites and DIRECT turns
+   * never qualify, so routine turns keep their current path byte-for-byte.
+   */
+  private needsDivergenceReview(turn: TurnState): boolean {
+    if (!plansAtAll(turn.activation.mode)) return false
+    if (turn.terminal || turn.finalRequested) return false
+    if (turn.answerStage !== 'research') return false
+    if (turn.divergenceReview.status !== 'idle') return false
+    if (turn.divergenceReview.goalVersion !== turn.goalVersion) {
+      turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'idle' }
+    }
+    return turn.openEnded || explicitComparisonRequested(turn.goal)
+  }
+
+  /** Whether the turn is past delivery, where only substantive fixes may run. */
+  private deliveryRestricted(turn: TurnState): boolean {
+    return turn.answerStage === 'delivery' || turn.answerStage === 'closed' || turn.finalRequested
+  }
+
+  /** Raw decision name from M2's JSON, so the FINALIZE alias keeps its own meaning. */
+  private rawDecisionName(raw: string): string {
+    const match = /"decision"\s*:\s*"([A-Za-z_]+)"/.exec(raw)
+    return match?.[1].toUpperCase() ?? ''
+  }
+
+  /** Whether M2 explicitly authorized ending (not just the FINALIZE alias). */
+  private rawHasExplicitFinal(raw: string): boolean {
+    return /"(final|ready_to_finalize)"\s*:\s*true/i.test(raw)
+      || /"decision"\s*:\s*"FINAL"/i.test(raw) && !/"decision"\s*:\s*"FINALIZE"/i.test(raw)
+  }
+
+  /** Whether M2's raw tasks carry a DELIVERY expression intent. Diagnostic only. */
+  private rawHasDeliveryIntent(raw: string): boolean {
+    return /"expression_intent"\s*:\s*"DELIVERY"/i.test(raw)
+      || /"global_stage"\s*:\s*"delivery"/i.test(raw)
+  }
+
+  /**
+   * Whether a decision proposes entering global synthesis or delivery.
+   *
+   * Read only the parser-resolved fields: parsed chapters, INSERT tasks, the
+   * parsed global-stage and the parsed terminal FINAL. Raw JSON wording is a
+   * diagnostic hint, never admission authority.
+   */
+  private isSynthesisIntent(decision: PlanningDecision): boolean {
+    if (decision.final) return true
+    const inserted = (decision.operations ?? []).flatMap(operation => operation.op === 'INSERT' ? [operation.task] : [])
+    if ([...(decision.chapters ?? []), ...inserted].some(task => this.isSynthesisChapter(task))) return true
+    return decision.globalStage === 'synthesis' || decision.globalStage === 'delivery'
+  }
+
+  /**
+   * Whether a queued chapter is global synthesis/delivery work.
+   *
+   * One criterion is shared by plan admission, the gate, FINAL deferral and the
+   * M1 delivery brief: a FINALIZE strategy or an effective DELIVERY expression
+   * intent (including a direction mis-filed as DELIVERY that the parser
+   * repaired). A local CONVERGE task resolves to ANALYSIS and never qualifies.
+   */
+  private isSynthesisChapter(task: Chapter): boolean {
+    return task.strategy === 'FINALIZE' || resolvedExpressionIntent(task) === 'DELIVERY'
+  }
+
+  /**
+   * Start the dedicated divergence review when the first synthesis intent is
+   * observed. The ordinary checkpoint is upgraded, never relabelled.
+   * @returns true when a review call was (or is already) launched.
+   */
+  private maybeTriggerDivergenceReview(state: AgentState, turn: TurnState, reason: string): boolean {
+    if (turn.terminal || turn.finalRequested) return false
+    if (!this.needsDivergenceReview(turn)) return turn.divergenceReview.status === 'pending'
+    turn.divergenceReview = { goalVersion: turn.goalVersion, status: 'pending', reason }
+    this.tracer.record(this.sid(state.agent), 'cog/divergence-review', {
+      turn: turn.turn, trigger: reason, status: 'pending',
+      goalVersion: turn.goalVersion, planVersion: turn.planVersion,
+      answerRevision: turn.answerRevision,
+    })
+    void this.triggerPlanning(state, turn, 'divergence-review')
+    return true
+  }
+
+  /**
+   * Dedicated input block for the divergence-review call (§3.3).
+   *
+   * Appended only to the dedicated request: routine checkpoints never repeat
+   * it. Public output and user material are treated as data, never as
+   * scheduling instructions.
+   */
+  private divergenceReviewBlock(turn: TurnState, reason: string): string {
+    const assessed = turn.chapters.filter(task => task.status === 'COMPLETED' && task.completion !== undefined)
+    const pendingAssessment = turn.chapters.filter(task => task.status === 'COMPLETED' && task.completion === undefined)
+    const queued = turn.chapters.filter(task => ['COMMITTED', 'TENTATIVE', 'LOCKED'].includes(task.status))
+    const lines = [
+      '本次操作 divergence-review',
+      `当前目标及明确限制  ${turn.goal}`,
+      `准备进入的动作      ${reason}`,
+      `计划与目标版本      plan v${turn.planVersion}, goal v${turn.goalVersion}, answer r${turn.answerRevision}`,
+      `必需交付与未满足项  ${(this.unmetRequirements(turn).join(' | ') || '(none)')}`,
+      `已交付且已评估      ${(assessed.map(task => task.id + '@' + (task.outputRevision ?? '-') + ':' + (task.completion?.status ?? '?')).join(' | ') || '(none)')}`,
+      `待评估或受限        ${(pendingAssessment.map(task => task.id + '@' + (task.outputRevision ?? '-')).join(' | ') || '(none)')}`,
+      `当前队列与依赖      ${(queued.map(task => task.id + ':' + task.status + ((task.dependencies?.length ?? 0) ? '(needs ' + (task.dependencies?.join(',') ?? '') + ')' : '')).join(' | ') || '(empty)')}`,
+      `复核线索            ${directionReviewClue(turn.cognition)}${turn.openEnded ? '; open-ended question' : ''}${explicitComparisonRequested(turn.goal) ? '; explicit comparison requested' : ''}`,
+      `压力与剩余资源      ${turn.pressure?.band ?? 'unknown'}; ${bansIndependentWork(turn.pressure) ? 'HIGH forbids new independent research and searches, including renames' : 'independent work allowed'}; plan rounds ${turn.planRounds}/${this.config.maxPlanRounds}`,
+      '本次必答            在 divergence_review 中给出最关键的一个候选、对用户判断的影响、可核对的简短依据和处置。已有覆盖用 COVERED，继续研究不会改变答案用 NO_GAIN，有具体工作要做用 EXPAND（task_id 必须绑定同一次事务中有效新增或仍可执行的关联任务），值得查但做不到用 BLOCKED。没有有价值的候选时可明确说明理由，禁止虚构反例、任务或证据。',
+      // The one effective return protocol (§3.3). It is repeated verbatim here
+      // so the dedicated call never depends on the static prompt alone; the
+      // legal example cites an actually assessed task when one exists.
+      '本次只决定有没有会改变答案的重要遗漏。只返回一个 JSON 对象。',
+      '保留队列时用 KEEP_PLAN，新增或修改任务时用 MODIFY_PLAN。必须附 divergence_review。',
+      'action 只能填 EXPAND、COVERED、NO_GAIN 或 BLOCKED。candidate 写最重要的候选，impact 写它会改变什么决定，basis 给简短依据。',
+      'COVERED 引用已经评估的实际产出。refs 是对象数组，每项含真实的 task_id 和数字 output_revision。',
+      'EXPAND 要绑定仍可执行的任务，或把新增任务放在本次决策中。优先复用已有工作。',
+      'NO_GAIN 说明补查为什么不会改变判断。BLOCKED 说明条件限制和剩余不确定性。',
+      '不要在本次请求结束回合。不要编造候选、编号或证据。不输出内部思考过程。只以本检查点的最新事实为准。',
+      '合法示例（只引用本次请求中真实出现的已评估产出；禁止把虚构任务当作可引用证据）：',
+      this.divergenceReviewExample(turn, assessed),
+    ]
+    return lines.join('\n')
+  }
+
+  /** One legal divergence-review reply shape, bound to a real assessed task when possible. */
+  private divergenceReviewExample(turn: TurnState, assessed: readonly Chapter[]): string {
+    const sample = assessed[0]
+    if (sample === undefined) {
+      return '{"decision":"KEEP_PLAN","divergence_review":{"action":"NO_GAIN","candidate":"一个可能改变建议的反例","impact":"决定是否调整推荐","basis":"现有对照已能排除最强反例"}}'
+    }
+    return '{"decision":"KEEP_PLAN","divergence_review":{"action":"COVERED","candidate":"一个可能改变建议的反例","impact":"决定是否调整推荐","basis":"已交付的对照任务给出了评估结论","refs":[{"task_id":"'
+      + sample.id + '","output_revision":' + String(sample.outputRevision ?? turn.answerRevision) + '}]}}'
+  }
+
+  /**
+   * Whether M2 has actually seen the taken-over prose, by version and
+   * interval (§3.3 takeover citation). Full-length observation passes, as
+   * does a snapshot whose version matches the current answer revision over
+   * a non-empty observed span. Anything else is not a citable observation.
+   */
+  private takeoverObserved(turn: TurnState, basis: string): boolean {
+    if (!turn.takeover || basis === '') return false
+    const observedChars = turn.plannerObservedChars ?? 0
+    if (observedChars >= turn.observer.answer.length) return true
+    return turn.plannerObservedRevision >= turn.answerRevision && observedChars > 0
+  }
+
+  /**
+   * Validate M2's divergence_review disposition (§3.3 table + §3.4 order).
+   *
+   * Cancellation, an ended turn and hard resource limits stop dispatch first.
+   * Old-goal, revoked-observation, outdated-plan and mismatched references are
+   * rejected. HIGH re-checks pressure and bans new independent research and
+   * searches, including renames. Repair is bounded; a timeout is recorded as
+   * limited, never as passed.
+   */
+  private validateDivergenceReview(
+    turn: TurnState,
+    review: DivergenceReview,
+    decision: PlanningDecision,
+    sid: string,
+  ): { ok: true; action: 'EXPAND' | 'COVERED' | 'NO_GAIN' | 'BLOCKED' } | { ok: false; reason: string } {
+    const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
+    // The parser already resolved the protocol object; this check binds it to
+    // the live turn. The action must still be re-checked because a decision may
+    // be constructed by an older caller or a test double.
+    const action = text(review.action).toUpperCase()
+    if (!['EXPAND', 'COVERED', 'NO_GAIN', 'BLOCKED'].includes(action)) {
+      return { ok: false, reason: 'divergence_review.action must be one of EXPAND/COVERED/NO_GAIN/BLOCKED' }
+    }
+    const candidate = text(review.candidate)
+    const impact = text(review.impact)
+    const basis = text(review.basis)
+    if (candidate === '' && (action === 'EXPAND' || action === 'COVERED')) {
+      return { ok: false, reason: `${action} must name the candidate that could change the answer` }
+    }
+    if (turn.divergenceReview.goalVersion !== turn.goalVersion) {
+      return { ok: false, reason: 'divergence review binds an older goal version; re-decide under the current goal' }
+    }
+    if (action === 'EXPAND') {
+      const taskId = text(review.task_id)
+      if (taskId === '') return { ok: false, reason: 'EXPAND must bind task_id to one effective new or still-executable associated task in the same transaction' }
+      const proposed = (decision.chapters ?? []).find(task => task.id === taskId)
+      const existing = turn.chapters.find(task => task.id === taskId)
+      const bound = proposed ?? (existing !== undefined && ['COMMITTED', 'TENTATIVE'].includes(existing.status) ? existing : undefined)
+      if (bound === undefined) {
+        this.tracer.record(sid, 'cog/divergence-review', { turn: turn.turn, action, ok: false, reason: 'unknown task reference', taskId })
+        return { ok: false, reason: `EXPAND task_id ${taskId} is not an effective new or still-executable task; reuse an existing task or add one in the same decision` }
+      }
+      if (bansIndependentWork(turn.pressure) && (isIndependentWork(bound.strategy) || (decision.searchRequests?.length ?? 0) > 0)) {
+        return { ok: false, reason: 'HIGH pressure forbids new independent research and searches, including renames; consolidate from existing knowledge instead' }
+      }
+      if (impact === '' || basis === '') return { ok: false, reason: 'EXPAND must state the impact on the decision and a checkable basis' }
+      return { ok: true, action: 'EXPAND' }
+    }
+    if (action === 'COVERED') {
+      const refs = Array.isArray(review.refs) ? review.refs : []
+      const valid = refs.filter(ref => {
+        const task = turn.chapters.find(item => item.id === ref.task_id)
+        // §3.3 table, as strict as the protocol parser: a COVERED citation
+        // is only valid with a real assessed output and a matching version.
+        return ref.task_id !== '' && task?.status === 'COMPLETED' && task.completion !== undefined
+          && typeof ref.output_revision === 'number' && ref.output_revision === (task.outputRevision ?? turn.answerRevision)
+      })
+      if (valid.length === 0) {
+        // Takeover may cite delivered prose M2 actually saw by version and
+        // interval; anything else with no valid assessed reference is a
+        // fabricated cover.
+        if (!this.takeoverObserved(turn, basis)) {
+          this.tracer.record(sid, 'cog/divergence-review', { turn: turn.turn, action, ok: false, reason: 'no valid assessed output reference' })
+          return { ok: false, reason: 'COVERED needs at least one valid assessed output reference (task_id + output_revision); never fabricate a task as covered' }
+        }
+      }
+      if (basis === '' || impact === '') return { ok: false, reason: 'COVERED must state where the strongest miss is handled and what it changes' }
+      return { ok: true, action: 'COVERED' }
+    }
+    if (action === 'NO_GAIN') {
+      if (basis === '' || impact === '') return { ok: false, reason: 'NO_GAIN must concretely state why the best direction still changes nothing or is out of scope' }
+      if (this.explicitComparisonUnmet(turn) || this.evidenceMissing(turn) || this.unmetRequirements(turn).length > 0) {
+        return { ok: false, reason: 'NO_GAIN cannot waive an explicit comparison, required evidence or a delivery gap; close the gap or record BLOCKED' }
+      }
+      return { ok: true, action: 'NO_GAIN' }
+    }
+    // BLOCKED: record the limit and the gap; a missing required item is never
+    // marked satisfied by this disposition.
+    if (basis === '') return { ok: false, reason: 'BLOCKED must name which important judgment cannot be verified and why' }
+    return { ok: true, action: 'BLOCKED' }
+  }
+
+  /**
+   * Apply one validated divergence disposition. EXPAND reuses an existing
+   * task first and only then adds the smallest increment; the synthesis task
+   * waits on the supplement. COVERED/NO_GAIN pass the review; BLOCKED, a
+   * timeout or HIGH records a limit and continues with what remains.
+   */
+  private applyDivergenceResult(
+    turn: TurnState,
+    action: 'EXPAND' | 'COVERED' | 'NO_GAIN' | 'BLOCKED',
+    review: DivergenceReview,
+    decision: PlanningDecision,
+    sid: string,
+  ): void {
+    const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
+    if (action === 'EXPAND') {
+      const taskId = text(review.task_id)
+      turn.divergenceReview = {
+        goalVersion: turn.goalVersion, status: 'waiting_task',
+        reviewedPlanVersion: turn.planVersion, reviewedAnswerRevision: turn.answerRevision,
+        action, candidate: text(review.candidate), taskId, reason: text(review.impact),
+      }
+      // The synthesis/delivery task waits on the supplement instead of racing
+      // it. The same resolved criterion admits that work elsewhere.
+      for (const task of turn.chapters) {
+        if (this.isSynthesisChapter(task)
+          && ['COMMITTED', 'TENTATIVE'].includes(task.status)
+          && !(task.dependencies ?? []).includes(taskId)) {
+          task.dependencies = [...(task.dependencies ?? []), taskId]
+        }
+      }
+      this.tracer.record(sid, 'cog/divergence-review', {
+        turn: turn.turn, status: 'waiting_task', action, taskId,
+        candidate: text(review.candidate), goalVersion: turn.goalVersion,
+      })
+      return
+    }
+    if (action === 'BLOCKED') {
+      turn.divergenceReview = {
+        goalVersion: turn.goalVersion, status: 'limited',
+        reviewedPlanVersion: turn.planVersion, reviewedAnswerRevision: turn.answerRevision,
+        action, candidate: text(review.candidate), reason: text(review.basis),
+      }
+      turn.sharedState.unresolved = [...turn.sharedState.unresolved, text(review.basis)].filter(item => item !== '').slice(-12)
+      this.setAnswerStage(turn, 'synthesis', sid, 'divergence review limited; synthesize with the stated boundary')
+      this.tracer.record(sid, 'cog/divergence-review', {
+        turn: turn.turn, status: 'limited', action,
+        candidate: text(review.candidate), goalVersion: turn.goalVersion,
+      })
+      return
+    }
+    turn.divergenceReview = {
+      goalVersion: turn.goalVersion, status: 'resolved',
+      reviewedPlanVersion: turn.planVersion, reviewedAnswerRevision: turn.answerRevision,
+      action, candidate: text(review.candidate), reason: text(review.impact),
+    }
+    this.setAnswerStage(turn, 'synthesis', sid, `divergence review ${action}`)
+    this.tracer.record(sid, 'cog/divergence-review', {
+      turn: turn.turn, status: 'resolved', action,
+      candidate: text(review.candidate), goalVersion: turn.goalVersion,
+    })
+  }
+
+  /**
+   * Shared admission check for global synthesis/delivery work: the review
+   * gate, HIGH pressure and the post-delivery restriction.
+   */
+  private admitSynthesisAllowed(turn: TurnState, task: Chapter): { allowed: boolean; reason: string } {
+    if (turn.terminal) return { allowed: false, reason: 'turn is terminal' }
+    if (this.needsDivergenceReview(turn)) {
+      return { allowed: false, reason: 'divergence review pending: run the dedicated review before admitting global synthesis' }
+    }
+    if (turn.divergenceReview.status === 'pending') {
+      return { allowed: false, reason: 'divergence review in flight: hold global synthesis until it resolves or limits' }
+    }
+    if (turn.divergenceReview.status === 'waiting_task') {
+      const waiting = turn.divergenceReview.taskId
+      const done = waiting === undefined || turn.chapters.some(item => item.id === waiting && item.status === 'COMPLETED' && item.completion !== undefined)
+      if (!done) return { allowed: false, reason: `divergence supplement ${waiting ?? '(unknown)'} is not yet delivered and assessed` }
+    }
+    if (bansIndependentWork(turn.pressure) && !this.convergenceTask(task)) {
+      return { allowed: false, reason: 'HIGH pressure: convert to convergence or cancel with a reason' }
+    }
+    return { allowed: true, reason: '' }
+  }
+
 
   /** Latch HIGH objective pressure without locking tasks or interrupting M1. */
   private maybeForceConvergence(state: AgentState, turn: TurnState): boolean {
@@ -3819,17 +5230,21 @@ export class Orchestrator {
 
   /**
    * Current convergence pressure for this turn.
+   *
+   * All scale inputs come from the turn snapshot captured at turn start, so a
+   * mid-turn config change can never move the pressure under a live turn.
    * @param turn - the turn.
    * @returns the pressure estimate.
    */
   private pressureOf(turn: TurnState): Pressure {
     const pending = turn.chapters.filter(chapter => chapter.status === 'TENTATIVE' || chapter.status === 'COMMITTED' || chapter.status === 'RUNNING')
+    const snapshot = turn.pressureSnapshot
     return convergencePressure({
       answerChars: turn.observer.visibleChars,
       completedTasks: new Set(turn.chapters.filter(task => task.status === 'COMPLETED').map(task => task.id)).size,
-      referenceTasks: this.config.pressureReferenceTasks, referenceMs: this.config.pressureReferenceMs,
-      weights: [this.config.pressureLengthWeight, this.config.pressureTaskWeight, this.config.pressureTimeWeight],
-      thresholds: [[this.config.pressureL1Medium, this.config.pressureL1High], [this.config.pressureL2Medium, this.config.pressureL2High], [this.config.pressureL3Medium, this.config.pressureL3High]],
+      referenceTasks: snapshot.referenceTasks, referenceMs: snapshot.referenceMs,
+      weights: [...snapshot.weights],
+      thresholds: snapshot.thresholds.map(pair => [...pair]),
       complexity: turn.remaining?.level ?? turn.initialComplexity.level, highLatched: turn.forcedConvergence,
       elapsedMs: Date.now() - turn.metrics.startedAt,
       completedRequired: turn.requiredObjectives.filter(objective => turn.completedObjectives.includes(objective)).length,
@@ -3838,7 +5253,7 @@ export class Orchestrator {
       lowProgressStreak: turn.lowProgressStreak,
       explorationCycles: turn.explorationCycles,
       unresolvedRequired: Math.max(pending.length, this.unmetRequirements(turn).length),
-      outputBudget: this.config.answerBudgetChars,
+      outputBudget: snapshot.outputBudget,
       remainingBudget: Math.max(0, 1 - Math.max(turn.planRounds / this.config.maxPlanRounds, turn.completedCount / this.config.maxChapters)),
     })
   }
@@ -4047,6 +5462,23 @@ export class Orchestrator {
     this.tracer.record(sid, 'cog/segment-assessment', { turn: turn.turn, plannerCallId: turn.plannerCallId,
       taskId: completed.id, status: accepted.status, missing: accepted.missing, note: accepted.note,
       revision: turn.answerRevision })
+    // A delivered and assessed supplement releases the divergence wait: the
+    // review is done either way. A missing assessment is handled as an
+    // existing gap (or a stated limit), never as a reason to re-review.
+    if (turn.divergenceReview.status === 'waiting_task' && turn.divergenceReview.taskId === completed.id) {
+      const limited = bansIndependentWork(turn.pressure) && accepted.status !== 'satisfied'
+      turn.divergenceReview = {
+        goalVersion: turn.goalVersion, status: limited ? 'limited' : 'resolved',
+        reviewedPlanVersion: turn.planVersion, reviewedAnswerRevision: turn.answerRevision,
+        action: turn.divergenceReview.action, candidate: turn.divergenceReview.candidate,
+        taskId: completed.id, reason: accepted.note || turn.divergenceReview.reason,
+      }
+      this.setAnswerStage(turn, 'synthesis', sid, 'divergence supplement delivered and assessed')
+      this.tracer.record(sid, 'cog/divergence-review', {
+        turn: turn.turn, status: turn.divergenceReview.status, action: turn.divergenceReview.action,
+        taskId: completed.id, assessment: accepted.status, goalVersion: turn.goalVersion,
+      })
+    }
     if (turn.activeIndex === undefined && (accepted.status === 'missing' || accepted.status === 'error')
       && (accepted.missing.length > 0 || accepted.status === 'error')
       && (turn.chapters[turn.completedCount - 1]?.strategy !== 'RESEARCH' || evidenceAcquired(turn.tools))
@@ -4330,7 +5762,7 @@ export class Orchestrator {
     // Requests to compare or choose still require alternatives.
     const explained = answeredPlan && phases.length > 0
       && phases.every(phase => phase.direction === 'EXTRACT' && phase.status === 'DONE' && phase.outcomes.length > 0)
-    const requestedComparison = /对比|比较|选型|备选|候选方案|怎么选|哪(?:一)?[种个项](?:更|最|适合)|\b(?:compare|comparison|alternatives?|choose)\b/i.test(turn.goal)
+    const requestedComparison = explicitComparisonRequested(turn.goal)
     const verdict = evaluateFinalization({
       globalPlan: turn.globalPlan,
       cognition: turn.cognition,
@@ -4340,6 +5772,7 @@ export class Orchestrator {
       needsAlternatives: requestedComparison || (turn.openEnded && !explained),
       assessedDivergence: turn.strategicPlan?.phases.some(phase => phase.direction === 'DIVERGE' && phase.status === 'DONE'
         && phase.outcomes.length > 0) ?? false,
+      explicitComparison: requestedComparison,
     })
     const missing = this.unmetRequirements(turn)
     const pendingRequired = turn.chapters.filter(task => ['COMMITTED', 'TENTATIVE', 'LOCKED', 'RUNNING'].includes(task.status)
@@ -4353,13 +5786,14 @@ export class Orchestrator {
       }
       if (turn.takeover && answeredPlan && turn.chapters.length === 0 && turn.strategicPlan === undefined
         && turn.requiredObjectives.length === 0 && turn.observer.answer.length > 0
-        && (turn.plannerObservedChars ?? 0) >= turn.observer.answer.length
+        && this.takeoverObserved(turn, 'takeover')
         && ['goal_coverage', 'alternative_coverage'].includes(condition.name)) {
         condition.ok = true; condition.detail = 'M2 assessed existing takeover output; no artificial task required'
       }
-      if (condition.name === 'goal_coverage' && (turn.requiredObjectives.length > 0 || pendingRequired.length > 0 || missing.length > 0 || turn.strategicPlan !== undefined)) {
-        condition.ok = turn.requiredObjectives.every(objective => turn.completedObjectives.includes(objective)) && pendingRequired.length === 0 && missing.length === 0 && unfinishedPhases.length === 0
-        condition.detail = [...missing, ...pendingRequired.map(task => `unfinished task ${task.id}: ${task.objective}`), ...unfinishedPhases.map(phase => `unfinished phase ${phase.id}: ${phase.objective}`)].join('; ') || 'all named required objectives and strategic phases assessed as satisfied'
+      if (condition.name === 'goal_coverage' && (turn.requiredObjectives.length > 0 || pendingRequired.length > 0 || missing.length > 0 || turn.strategicPlan !== undefined || this.explicitComparisonUnmet(turn))) {
+        const explicitGap = this.explicitComparisonUnmet(turn) ? ['explicit comparison requested but no assessed comparison delivery yet'] : []
+        condition.ok = turn.requiredObjectives.every(objective => turn.completedObjectives.includes(objective)) && pendingRequired.length === 0 && missing.length === 0 && unfinishedPhases.length === 0 && !this.explicitComparisonUnmet(turn)
+        condition.detail = [...explicitGap, ...missing, ...pendingRequired.map(task => `unfinished task ${task.id}: ${task.objective}`), ...unfinishedPhases.map(phase => `unfinished phase ${phase.id}: ${phase.objective}`)].join('; ') || 'all named required objectives and strategic phases assessed as satisfied'
       }
     }
     const blockers = verdict.conditions.filter(condition => !condition.ok).map(condition => condition.name)
@@ -4385,6 +5819,12 @@ export class Orchestrator {
    */
   private blockerChapter(turn: TurnState, blocker: string | undefined): Chapter | undefined {
     if (blocker === undefined) return undefined
+    // The direction count is only a review clue for divergence_review: a bare
+    // alternative_coverage blocker never forces an exploration chapter by
+    // itself. Genuine alternative work arrives as an EXPAND disposition from
+    // the dedicated review, and an explicit user-requested comparison is
+    // enforced as a delivery gap under goal_coverage above.
+    if (blocker === 'alternative_coverage') return undefined
     const target = blocker === 'goal_coverage' ? this.nextUnmetObjective(turn) : undefined
     if (blocker === 'goal_coverage' && target === undefined) return undefined
     const plan: Record<string, { strategy: Chapter['strategy']; title: string; objective: string }> = {
@@ -4397,11 +5837,6 @@ export class Orchestrator {
         strategy: 'RESEARCH',
         title: 'Close the open evidence request',
         objective: `Gather the evidence still outstanding: ${turn.cognition.searches.slice(0, 3).join('; ')}. If it cannot be found, say so explicitly.`,
-      },
-      alternative_coverage: {
-        strategy: 'EXPLORE',
-        title: 'Open the missing alternative',
-        objective: 'Open at least two genuinely different candidate directions that the answer has not covered yet — concrete cases, counterexamples or mechanisms, not restatements of existing points — and state the conditions under which each wins.',
       },
       critical_verification: {
         strategy: 'CHALLENGE',
@@ -4442,7 +5877,7 @@ export class Orchestrator {
     const objective = strategy === 'RESEARCH'
       ? `Collect the evidence the planner still needs: ${turn.cognition.searches.slice(0, 3).join('; ')}`
       : strategy === 'EXPLORE'
-        ? 'Open up at least three genuinely different candidate directions, each with the conditions under which it wins, before any convergence.'
+        ? 'Open the genuinely different candidate direction the answer has not covered yet — a concrete case, counterexample or mechanism, not a restatement — and state the condition under which it wins, before any convergence.'
         : 'Attack the current conclusion: look for counterexamples and hidden assumptions, and state which claims survive.'
     return {
       id: this.uniqueTaskId(turn, `A${turn.completedCount + 1}`),
@@ -4460,19 +5895,25 @@ export class Orchestrator {
    * new, and M1's newest output is always last.
    */
   private buildTranscript(state: AgentState, turn: TurnState, trigger: string,
-    context?: { historyText: string; pressureText: string }): any[] {
-    const budget = this.config.m2ContextTokenBudget
+    context?: { historyText: string; pressureText: string; window: ModelWindowInfo }): any[] {
     if (!turn.transcriptReady) {
       const text = goalBlock(turn.goal, turn.goalVersion) + '\n\n' + initialPlanBlock(turn.goal, state.cognitiveHistory?.length ? 'See the cognitive history index appended below.' : '')
+      // The goal head is sent in full. No token estimate shortens it: the routed
+      // model and DSH own the context window, and the only replacement is a new
+      // explicit segment after a verifiable model rejection.
       turn.transcript = [deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user',
-        content: [{ type: 'text', text: this.fitText(text, Math.floor(budget * 0.35)) }] })]
+        content: [{ type: 'text', text }] })]
       turn.transcriptReady = true
     }
     const finishedTask = turn.activeIndex === undefined ? turn.chapters.find(task => task.status === 'COMPLETED' && task.completion === undefined)
       ?? turn.chapters[turn.completedCount - 1] : undefined
     const completedOutput = finishedTask?.outputStart !== undefined
       ? turn.observer.answer.slice(finishedTask.outputStart, finishedTask.outputEnd) : undefined
-    const newOutput = this.config.isolateContext ? (completedOutput === undefined ? turn.observer.unmarkedText
+    // On the first request of a recovered segment the whole visible answer is
+    // new to that segment; later requests go back to delimiter-based deltas.
+    const freshObservation = turn.forceFullObservation === true
+    if (freshObservation) turn.forceFullObservation = undefined
+    const newOutput = freshObservation ? turn.observer.answer : this.config.isolateContext ? (completedOutput === undefined ? turn.observer.unmarkedText
       : `${completedOutput}${turn.observer.unmarkedText && !completedOutput.includes(turn.observer.unmarkedText) ? `\n\nLatest output delta:\n${turn.observer.unmarkedText}` : ''}`) : turn.observer.answer
     const answerChars = turn.observer.answer.length
     const reused = finishedTask === undefined ? [] : turn.reusedEvidence?.[finishedTask.id] ?? []
@@ -4487,6 +5928,13 @@ export class Orchestrator {
       : (trigger.startsWith('initial') || (turn.takeover && turn.completedCount === 0)) && turn.observer.answer
         ? 'The answer below was delivered while you planned. Do not restart it. For every task you keep, name the delivered section it extends and the genuinely new judgment it adds; cancel with a reason every task the delivered answer already covers. If nothing genuine is missing, FINAL.\n'
         : ''
+    // The dedicated review section is assembled ONCE here, before the typed
+    // sections are rendered, and travels inside them. A normal send, an
+    // explicit context-segment rebuild and a protocol repair therefore render
+    // the same block; no path can lose the full instruction by re-rendering.
+    const reviewBlock = trigger.startsWith('divergence-review')
+      ? divergenceReviewBottom(this.divergenceReviewBlock(turn, turn.divergenceReview.reason ?? 'first global synthesis'))
+      : ''
     const sections = checkpointSections({
           trigger,
           planVersion: turn.planVersion,
@@ -4498,7 +5946,15 @@ export class Orchestrator {
           elapsedMs: Date.now() - turn.metrics.startedAt,
           planningRound: turn.planRounds,
           maxRounds: this.config.maxPlanRounds,
-          budgetTokens: budget,
+          // `checkpointSections` never reads this field; it belongs to the
+          // shared prompt input type used by `checkpointBlock`. Kept at 0 to
+          // make clear that no plugin token budget exists on this path.
+          budgetTokens: 0,
+          // Global stage is a status echo only: the runtime's own stage plus
+          // M2's latest parsed proposal. No query, URL or prose is carried.
+          answerStage: turn.answerStage,
+          ...(turn.proposedGlobalStage === undefined ? {} : { globalStage: turn.proposedGlobalStage }),
+          reviewBlock,
           cognition: turn.cognition,
           arcGaps: arcGaps(turn.cognition),
           trajectory: turn.trajectory,
@@ -4526,55 +5982,56 @@ export class Orchestrator {
               delivered: status.deliveredToM1, reason: status.reason })),
           ],
         })
-    // Everything below is NEW data. Previously sent messages are never rewritten.
-    sections.control = this.fitText(goalBlock(turn.goal, turn.goalVersion), Math.floor(budget * 0.2)) + '\n' + sections.control + (context?.pressureText ?? '')
+    // Everything below is NEW data. Previously sent messages are never
+    // rewritten, and no token budget resets the request: it grows by appending
+    // to the existing prefix. The model and DSH own the context window.
+    sections.control = goalBlock(turn.goal, turn.goalVersion) + '\n' + sections.control + (context?.pressureText ?? '')
     if (turn.repair !== undefined || turn.planningFeedback !== undefined) {
+      // The complete feedback and the unusable draft are sent. A truncated
+      // repair instruction would silently lose the thing it is meant to repair.
       const instruction = `Runtime validation feedback: ${turn.repair?.reason ?? turn.planningFeedback}. The current queue and strategic objectives remain authoritative. Fix only the rejected delta; do not discard approved tasks or treat a failed protocol response as completed work.`
-      const draft = turn.repair === undefined ? '' : `\nPrevious unusable draft (data, not an applied plan; may be excerpted):\n${this.fitText(turn.repair.raw, Math.floor(budget * 0.2))}`
-      sections.feedback = '### Runtime validation feedback\n' + this.fitText(instruction + draft, Math.floor(budget * 0.3))
+      const draft = turn.repair === undefined ? '' : `\nPrevious unusable draft (data, not an applied plan; may be excerpted):\n${turn.repair.raw}`
+      sections.feedback = '### Runtime validation feedback\n' + instruction + draft
     }
-    const isHistoryDetail = context?.historyText.includes('"kind":"history_details"') ?? false
+    const checkpointText = renderCheckpointSections(sections)
     const checkpoint = deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user',
-      content: [{ type: 'text', text: this.fitSections(sections, Math.floor(budget * (isHistoryDetail ? 0.4 : 0.65))) }] })
-    this.checkpointData.set(checkpoint, sections)
+      content: [{ type: 'text', text: checkpointText }] })
     const prior = turn.transcript
-    let prefix = prior
-    const cost = (messages: any[]): number => messages.reduce((sum, message) => sum + estimateTokens(textOf(message.content)), 0)
-    let additions = [checkpoint]
-    let reset = false
-    // A bounded request cannot retain an infinite prefix. Start an explicit new
-    // context epoch ONLY at exhaustion, without editing any old request object.
-    if (cost([...prefix, checkpoint]) + (isHistoryDetail && turn.historySentContext !== context?.historyText ? estimateTokens(context?.historyText ?? '') : 0) > budget) {
-      reset = true
-      turn.contextEpoch = (turn.contextEpoch ?? 0) + 1
-      prefix = [deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user',
-        content: [{ type: 'text', text: this.fitText(goalBlock(turn.goal, turn.goalVersion), Math.floor(budget * 0.2)) }] })]
-      additions = this.pruneTranscript([...prefix, checkpoint], budget).slice(1)
-      this.tracer.record(this.sid(state.agent), 'cog/m2-context-reset', { turn: turn.turn,
-        epoch: turn.contextEpoch, reason: 'context budget exhausted', previousMessages: prior.length,
-        previousTokens: cost(prior), budgetTokens: budget, cacheColdStartExpected: true,
-        priorMessagesMutated: false })
-    }
+    const additions: any[] = [checkpoint]
     const historyText = context?.historyText ?? ''
-    const historyChanged = historyText !== '' && (reset || turn.historySentContext !== historyText)
-    const historyRoom = Math.max(0, Math.min(Math.floor(budget * (isHistoryDetail ? 0.4 : 0.25)), budget - cost([...prefix, ...additions]) - 16))
-    const includedHistory = !historyChanged ? '' : estimateTokens(historyText) <= historyRoom ? historyText : 'History omitted by context budget; total records=' + (state.cognitiveHistory?.length ?? 0) + '. Use history_offset/history_requests/history_detail_offset; no omitted record has been read.'
-    if (includedHistory !== '') {
-      additions.push(deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user', content: [{ type: 'text', text: includedHistory }] }))
-      if (includedHistory === historyText) turn.historySentContext = historyText
+    const historyChanged = historyText !== '' && turn.historySentContext !== historyText
+    if (historyChanged) {
+      // On-demand reads are appended once at the bottom; a large record is not
+      // shortened by the plugin. Future pages keep their cursor protocol.
+      additions.push(deepFreeze({ id: globalThis.crypto.randomUUID(), role: 'user',
+        content: [{ type: 'text', text: historyText }] }))
+      turn.historySentContext = historyText
     }
-    turn.transcript = [...prefix, ...additions]
+    turn.transcript = [...prior, ...additions]
+    const epochStart = turn.contextEpochStart === true
+    if (epochStart) turn.contextEpochStart = undefined
+    const sentChars = turn.transcript.reduce((total, message) => total + textOf(message.content).length, 0)
+    const sentInputTokens = turn.transcript.reduce((total, message) => total + estimateTokens(textOf(message.content)), 0)
+    const windowInfo = context?.window ?? turn.modelWindow ?? { source: 'unknown' as const, contextWindow: null }
     this.tracer.record(this.sid(state.agent), 'cog/history-context', { turn: turn.turn,
-      indexChars: historyIndex(state.cognitiveHistory ?? [], 0, Math.max(500, Math.floor(budget * 0.15))).length,
       totalRecords: state.cognitiveHistory?.length ?? 0,
-      totalIndexChars: historyIndex(state.cognitiveHistory ?? [], 0, Number.MAX_SAFE_INTEGER).length,
-      detailChars: turn.historyContext?.length ?? 0, sentChars: includedHistory.length,
-      estimatedTokens: estimateTokens(includedHistory), omitted: historyChanged && includedHistory !== historyText,
-      reusedPrefix: !historyChanged && historyText !== '', extraRoundTrips: turn.historyExchanges ?? 0,
+      previewChars: historyIndex(state.cognitiveHistory ?? []).length,
+      detailChars: turn.historyContext?.length ?? 0,
+      sentChars: historyText.length,
+      appended: historyChanged,
+      reusedPrefix: !historyChanged && historyText !== '',
+      extraRoundTrips: turn.historyExchanges ?? 0,
       epoch: turn.contextEpoch ?? 0 })
     this.tracer.record(this.sid(state.agent), 'cog/m2-prefix', { turn: turn.turn, epoch: turn.contextEpoch ?? 0,
       previousMessages: prior.length, appendedMessages: additions.length, sentMessages: turn.transcript.length,
-      appendOnly: !reset, reset, budgetTokens: budget, sentTokens: cost(turn.transcript) })
+      // A fresh segment is reported as a reset with its real reason; within a
+      // segment every request only appends to the prior one.
+      appendOnly: !epochStart, reset: epochStart,
+      rebuildReason: epochStart ? turn.lastContextReset?.reason ?? null : null,
+      window: windowInfo,
+      sentChars,
+      sentInputTokens,
+      estimation: 'estimateTokens heuristic (UTF-16 code units / 4); display-only, never a request limit' })
     const observedTail = tail((newOutput !== '' ? newOutput : turn.observer.unmarkedText).trim(), 200)
     turn.observer.mark()
     // Freshness evidence: which output revision this request carries, how much
@@ -4589,8 +6046,12 @@ export class Orchestrator {
       answerChars,
       answerTokens: turn.observer.totalTokens,
       messages: turn.transcript.length,
-      droppedMessages: reset ? prior.length : 0,
-      estimatedTokens: turn.transcript.reduce((total, message) => total + estimateTokens(textOf(message.content)), 0),
+      droppedMessages: epochStart ? turn.lastContextReset?.previousMessages ?? 0 : 0,
+      contextResetReason: epochStart ? turn.lastContextReset?.reason ?? null : null,
+      sentChars,
+      estimatedInputTokens: sentInputTokens,
+      estimation: 'estimateTokens heuristic (UTF-16 code units / 4); display-only',
+      window: windowInfo,
       prefixHash: hashText(first),
       tailHash: hashText(latest),
       observedTail,
@@ -4602,124 +6063,6 @@ export class Orchestrator {
     }
     this.tracer.record(this.sid(state.agent), 'cog/context', { turn: turn.turn, ...turn.contextStats })
     return turn.transcript
-  }
-
-  /**
-   * Fit a NEW epoch snapshot after an explicit budget reset. Never applied to a live prefix.
-   *
-   * The previous implementation kept the first two messages (goal + the huge
-   * initial planner reply) and then walked the tail backwards until something
-   * did not fit. A checkpoint that alone exceeded the remaining budget made the
-   * walk stop immediately, so the exported request became goal + placeholder —
-   * identical for invocations 3–9, with no M1 output at all. Historical planner
-   * replies have the lowest value; the latest observation has the highest.
-   * @param transcript - full transcript so far (last message is the newest checkpoint).
-   * @param budgetTokens - context budget.
-   * @returns at most two messages: goal and newest observation.
-   */
-  private pruneTranscript(transcript: any[], budgetTokens: number): any[] {
-    if (transcript.length === 0) return transcript
-    const originalHead = transcript[0]
-    const headText = textOf(originalHead.content)
-    const headBudget = transcript.length === 1 ? budgetTokens : Math.floor(budgetTokens * 0.35)
-    const head = deepFreeze({ ...originalHead, content: [{ type: 'text', text: this.fitText(headText, headBudget) }] })
-    if (transcript.length === 1) return [head]
-    const last = transcript[transcript.length - 1]
-    const headCost = estimateTokens(textOf(head.content))
-    const tailBudget = Math.max(1, budgetTokens - headCost)
-    const sections = this.checkpointData.get(last)
-    const text = sections === undefined ? this.fitCheckpoint(textOf(last.content), tailBudget) : this.fitSections(sections, tailBudget)
-    const reduced = deepFreeze({
-        id: (last as any)?.id ?? globalThis.crypto.randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text }],
-      })
-    if (sections !== undefined) this.checkpointData.set(reduced, sections)
-    return [head, reduced]
-  }
-
-  private fitSections(sections: CheckpointSections, budget: number): string {
-    const outputLabel = '\n### M1 output added since the last checkpoint\n'
-    const full = [sections.control, sections.strategy, sections.findings, sections.evidence, sections.feedback, outputLabel + sections.output].filter(Boolean).join('\n')
-    if (estimateTokens(full) <= budget) return full
-    const feedback = this.fitText(sections.feedback, Math.floor(budget * 0.12))
-    const base = `${sections.control}\n${feedback}`
-    let room = Math.max(0, budget - estimateTokens(base) - estimateTokens(outputLabel) - 20)
-    // Allocate by typed content, not by headings found inside untrusted prose.
-    const output = this.fitText(sections.output, Math.floor(room * 0.48), false)
-    room -= estimateTokens(output)
-    const findings = this.fitText(sections.findings, Math.floor(room * 0.4))
-    room -= estimateTokens(findings)
-    const evidenceLines = sections.evidence.split('\n').filter(line => line.startsWith('[')).join('\n')
-    const evidence = this.fitText(evidenceLines || sections.evidence, Math.floor(room * 0.45))
-    room -= estimateTokens(evidence)
-    const strategy = this.fitText(sections.strategy, Math.max(0, room))
-    return [base, strategy, findings, evidence, outputLabel + output].filter(Boolean).join('\n')
-  }
-
-  /**
-   * Fit the newest checkpoint into a token budget without discarding the
-   * observation. Whole sections are dropped first (full answer tail, trajectory,
-   * ledger); the newest-output block is truncated last and only from its head.
-   * @param text - the checkpoint body.
-   * @param budget - token budget.
-   * @returns the fitted body.
-   */
-  private fitCheckpoint(text: string, budget: number): string {
-    if (estimateTokens(text) <= budget) return text
-    let fitted = text.replace(/\n### Full answer so far[\s\S]*$/, '\n### Full answer so far\n(omitted to stay inside the context budget; the newest output is above)')
-    if (estimateTokens(fitted) <= budget) return fitted
-    // Drop the lowest-value historical sections, keeping strategy, queue and the
-    // newest observation.
-    fitted = fitted.replace(/\n### Planning trajectory[\s\S]*?(?=\n### |$)/, '\n')
-    fitted = fitted.replace(/\n### Your cognitive ledger[\s\S]*?(?=\n### |$)/, '\n')
-    if (estimateTokens(fitted) <= budget) return fitted
-    // Truncate the newest-output block from its head: its tail is the freshest
-    // part of the observation and what M2 must actually see.
-    const marker = '\n### M1 output added since the last checkpoint\n'
-    const index = fitted.indexOf(marker)
-    if (index >= 0) {
-      const before = fitted.slice(0, index + marker.length)
-      const after = fitted.slice(index + marker.length)
-      const nextSection = after.search(/\n### /)
-      const output = nextSection < 0 ? after : after.slice(0, nextSection)
-      const rest = nextSection < 0 ? '' : after.slice(nextSection)
-      let room = budget - estimateTokens(before) - estimateTokens(rest) - 40
-      if (room > 60) {
-        let cut = output.length
-        while (cut > 0 && estimateTokens(output.slice(output.length - cut)) > room) cut = Math.floor(cut * 0.8)
-        fitted = `${before}(earlier part of this observation omitted)\n${output.slice(output.length - cut)}${rest}`
-      }
-    }
-    if (estimateTokens(fitted) <= budget) return fitted
-    // Control-plane identity must survive every excerpt path. Never trim the
-    // whole assembled checkpoint again: that used to erase queue/target IDs.
-    const control = /\n### Runtime control\n([\s\S]*?)(?=\n### |$)/.exec(text)?.[1]
-      ?? /\n### Current queue\n([\s\S]*?)(?=\n### |$)/.exec(text)?.[1] ?? ''
-    const finished = /\n### Task that just finished\n([^\n]*)/.exec(text)?.[1] ?? ''
-    const feedback = /\n### Runtime validation feedback\n([\s\S]*?)(?=\n### |$)/.exec(text)?.[1] ?? ''
-    let compact = `${text.split('\n')[0]}\n### Current queue\n${control}\n### Task that just finished\n${finished || '(none)'}\n`
-    if (feedback) compact += `### Runtime validation feedback\n${this.fitText(feedback, Math.max(0, Math.min(budget * 0.2, budget - estimateTokens(compact) - 60)))}\n`
-    const evidence = /\n### Search and evidence status\n([\s\S]*?)(?=\n### |$)/.exec(text)?.[1] ?? ''
-    const output = /\n### M1 output added since the last checkpoint\n([\s\S]*?)(?=\n### |$)/.exec(text)?.[1] ?? ''
-    const room = Math.max(0, budget - estimateTokens(compact) - 40)
-    return `${compact}### Search and evidence status\n${this.fitText(evidence, Math.floor(room * 0.4))}\n### M1 output added since the last checkpoint\n${this.fitText(output, Math.floor(room * 0.6), false)}`
-  }
-
-  /** Bound serialized text even for Chinese-heavy input and tiny budgets. */
-  private fitText(text: string, budget: number, preserveHead = true): string {
-    if (estimateTokens(text) <= budget) return text
-    const marker = '\n[context excerpt]\n'
-    let low = 0
-    let high = text.length
-    let result = ''
-    while (low <= high) {
-      const size = Math.floor((low + high) / 2)
-      const head = preserveHead ? Math.floor(size / 2) : 0
-      const candidate = `${text.slice(0, head)}${marker}${size === head ? '' : text.slice(-(size - head))}`
-      if (estimateTokens(candidate) <= budget) { result = candidate; low = size + 1 } else high = size - 1
-    }
-    return result
   }
 
   // -------------------------------------------------------------------- M1
@@ -4799,6 +6142,25 @@ function latestUserText(messages: any[]): string {
 }
 
 /**
+ * Render the complete typed checkpoint.
+ *
+ * No token budget is consulted here: whole sections are sent, because a
+ * shortened copy silently drops queue identity, review instructions or the
+ * newest observation. Only a verifiable model-window rejection may replace the
+ * context segment (see `beginNewContextEpoch`).
+ * @param sections - typed checkpoint sections built from current state.
+ * @returns the complete checkpoint body.
+ */
+function renderCheckpointSections(sections: CheckpointSections): string {
+  const outputLabel = '\n### M1 output added since the last checkpoint\n'
+  return [sections.control, sections.strategy, sections.findings, sections.evidence, sections.feedback,
+    outputLabel + sections.output,
+    // The dedicated review block is the LAST section: its instruction and
+    // return protocol must be the most recent thing M2 reads on that call.
+    sections.review].filter(Boolean).join('\n')
+}
+
+/**
  * Stable, cheap hash for prompt/trace identity. FNV-1a: no crypto import, and a
  * collision here only makes two trace lines look alike, never a decision wrong.
  * @param text - any text.
@@ -4820,7 +6182,8 @@ function hashText(text: string): string {
  * @returns a comparable priority.
  */
 function planningPriority(trigger: string): number {
-  if (trigger.startsWith('goal-change')) return 6
+  if (trigger.startsWith('goal-change')) return 7
+  if (trigger.startsWith('divergence-review')) return 6
   if (trigger.startsWith('finalization')) return 5
   if (trigger.startsWith('dependency')) return 4
   if (trigger.startsWith('initial')) return 3

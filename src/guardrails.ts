@@ -56,6 +56,36 @@ export interface Pressure {
   instruction: string
 }
 
+/**
+ * Whether the pressure band forbids new independent research or searches.
+ *
+ * HIGH bans new divergent or independent work including renames: M2 may edit,
+ * cancel with reasons, narrow, convert or consolidate from existing knowledge,
+ * but must not open a new research task or web search. This helper keeps the
+ * rule in one place so the prompt text, the checkpoint and the runtime gate
+ * cannot drift apart.
+ * @param pressure - the current estimate, when known.
+ * @returns true when independent work is forbidden.
+ */
+export function bansIndependentWork(pressure: Pressure | undefined): boolean {
+  return pressure?.band === 'high'
+}
+
+/**
+ * Whether a chapter strategy counts as new independent work under HIGH.
+ *
+ * Convergence work (CONVERGE/FINALIZE/SUMMARIZE/REVIEW) and evidence-free
+ * consolidation from existing material stay allowed; independent exploration
+ * (RESEARCH/EXPLORE/DEEPEN/CHALLENGE/VERIFY opening new ground) does not.
+ * Relabelling the strategy or direction does not escape the ban: the caller
+ * checks the convergence-task predicate, not the label alone.
+ * @param strategy - the proposed chapter strategy.
+ * @returns true when HIGH forbids admitting it as new work.
+ */
+export function isIndependentWork(strategy: string): boolean {
+  return ['RESEARCH', 'EXPLORE', 'DEEPEN', 'CHALLENGE', 'VERIFY'].includes(strategy)
+}
+
 /** One objective formula; quality, repetition, coverage and resource limits are independent. */
 export function convergencePressure(input: PressureInput): Pressure {
   const reference = input.outputBudget > 0 ? input.outputBudget : 20000
@@ -190,8 +220,9 @@ export class ReopeningBudget {
 /**
  * Build the final-synthesis instruction.
  *
- * Final synthesis integrates; it never regenerates. When the answer is already
- * complete, the honest instruction is to stop rather than produce a summary.
+ * Final synthesis integrates and delivers; it never regenerates. When the
+ * answer is already complete, the honest instruction is to stop rather than
+ * produce a second summary or restate the delivery.
  * @param input - what is still needed.
  * @returns the instruction text for M1.
  */
@@ -201,7 +232,7 @@ export function finalSynthesisInstruction(input: {
   correctionsOpen: boolean
   uncertaintiesOpen: boolean
 }): string {
-  const parts = ['Close the answer by integrating what is already established.']
+  const parts = ['Deliver the answer by integrating what is already established: state the judgment or recommendation the reader can act on, the decisive grounds for it, the first action to take, how to verify it, and the conditions that would change it.']
   if (input.unresolvedRequired.length > 0) {
     parts.push(`Only these required objectives are still open: ${input.unresolvedRequired.join(' | ')}. Address them; do not re-argue what is closed.`)
   } else {
@@ -212,7 +243,7 @@ export function finalSynthesisInstruction(input: {
   if (input.correctionsOpen) parts.push('Append only the necessary correction, explain what changed and why; already streamed text cannot be replaced.')
   if (input.uncertaintiesOpen) parts.push('Name the remaining uncertainty explicitly.')
   parts.push('If a validation changed nothing, say so in one sentence; do not write a validation report. If it changed the recommendation, state exactly what changed and why.')
-  parts.push('If the answer is already complete and coherent, stop without adding a summary.')
+  parts.push('If the answer is already complete and coherent, stop without adding a summary or delivering the same judgment twice.')
   return parts.join('\n')
 }
 

@@ -209,7 +209,7 @@ window.__ModuleLoader__.load({
           .catch((failure) => { if (live) setError(String((failure && failure.message) || failure || 'load failed')) })
         return () => { live = false }
       }, [props.attachment, props.loadImage])
-      if (error !== '') return h('div', { style: { fontSize: '12px', color: '#d9534f' } }, '图片加载失败：' + error)
+      if (error !== '') return h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary, #d9534f)' } }, '图片加载失败：' + error)
       if (src === '') return h('div', { style: { fontSize: '12px', opacity: 0.7 } }, '图片加载中…')
       return h(React.Fragment, null,
       h('img', {
@@ -253,7 +253,7 @@ window.__ModuleLoader__.load({
         return h('div', { style: { padding: '4px 2px', fontSize: '12px', opacity: 0.7 } }, '图片生成中…')
       }
       if (block && block.isError) {
-        return h('div', { style: { padding: '4px 2px', fontSize: '12px', color: '#d9534f' } },
+        return h('div', { style: { padding: '4px 2px', fontSize: '12px', color: 'var(--dsw-alias-state-error-primary, #d9534f)' } },
           texts.join(' ') || '图片未生成')
       }
       const summary = texts[0]
@@ -291,7 +291,7 @@ window.__ModuleLoader__.load({
         return h('div', { style: { padding: '4px 2px', fontSize: '12px', opacity: 0.7 } }, '图表发布中…')
       }
       if (block && block.isError) {
-        return h('div', { style: { padding: '4px 2px', fontSize: '12px', color: '#d9534f' } },
+        return h('div', { style: { padding: '4px 2px', fontSize: '12px', color: 'var(--dsw-alias-state-error-primary, #d9534f)' } },
           texts.join(' ') || '图表未发布')
       }
       if (images.length === 0) {
@@ -389,6 +389,272 @@ window.__ModuleLoader__.load({
       },
     }
 
+    /**
+     * Floating debug panel (§4): thinking mode + pressure reference + slim
+     * turn status, floating upward from the Toggle.
+     *
+     * COMMUNICATION STATUS (verified 2026-12-12, DSH 0.2.2-rc.5): DEGRADED.
+     * No per-session authorized bidirectional Host↔Client settings/state
+     * channel is available to this plugin: the only Client-callable Host path
+     * is `session.command()` (slash commands), which cannot read back
+     * settings or live diagnostics and lands every call in the visible
+     * transcript. This panel therefore NEVER calls `session.command()`
+     * (no new calls beyond the pre-existing switch on/off) and NEVER polls
+     * with slash commands. The settings area shows “尚未确认” with its
+     * Apply/Reset controls disabled; the status area shows only locally known
+     * state (switch + running) and '—' for everything Host-owned.
+     */
+    const PANEL_COMMS_DEGRADED = true
+    const PANEL_UNCONFIRMED = '尚未确认'
+    const BUDGET_MIN = 2000
+    const BUDGET_MAX = 200000
+    const SLIDER_MIN = 5000
+    const SLIDER_MAX = 100000
+
+    /** Local-only range hint; out-of-range input is rejected, never clamped. */
+    function budgetErrorFor(text) {
+      const trimmed = String(text == null ? '' : text).trim()
+      if (trimmed === '') return '请输入 ' + BUDGET_MIN + '–' + BUDGET_MAX + ' 的整数'
+      const value = Number(trimmed)
+      if (!Number.isInteger(value)) return '必须是整数（未修改已生效设置）'
+      if (value < BUDGET_MIN || value > BUDGET_MAX) {
+        return '超出范围 ' + BUDGET_MIN + '–' + BUDGET_MAX + '（未修改已生效设置）'
+      }
+      return ''
+    }
+
+    function SettingsPanel(props) {
+      const [mode, setMode] = React.useState('off')
+      const [budgetText, setBudgetText] = React.useState('15000')
+      const budgetError = budgetErrorFor(budgetText)
+      const sliderValue = (() => {
+        const value = Number(String(budgetText).trim())
+        if (!Number.isInteger(value)) return SLIDER_MIN
+        if (value < SLIDER_MIN) return SLIDER_MIN
+        if (value > SLIDER_MAX) return SLIDER_MAX
+        return value
+      })()
+      const row = { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px' }
+      const disabledNote = PANEL_UNCONFIRMED + '：无可用回传通道，控件已禁用（不做斜杠轮询）'
+      const modes = [
+        ['off', '关闭'],
+        ['key', '关键决策'],
+        ['full', '完整规划'],
+      ]
+      return h('div', {
+        role: 'dialog',
+        'aria-label': 'BreaSeek 设置（降级：尚未确认）',
+        // The panel is a sibling of the main switch: nothing here may bubble
+        // into the switch click, the composer, or the Esc-Esc stop sequence.
+        onClick: (event) => { event.stopPropagation() },
+        onMouseDown: (event) => { event.stopPropagation() },
+        onKeyDown: (event) => { event.stopPropagation() },
+        style: {
+          position: 'absolute',
+          bottom: 'calc(100% + 6px)',
+          left: '0',
+          zIndex: 1000,
+          minWidth: '264px',
+          maxWidth: '300px',
+          background: 'var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base, Canvas))',
+          color: 'var(--dsw-alias-label-primary, inherit)',
+          border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35))',
+          borderRadius: '10px',
+          boxShadow: '0 8px 28px rgba(0,0,0,0.22)',
+          padding: '10px 12px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+        },
+      },
+      h('div', { style: { fontSize: '12px', fontWeight: 700 } }, 'BreaSeek 设置'),
+      h('div', {
+        style: {
+          borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.25))',
+          paddingTop: '8px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '6px',
+        },
+      },
+      h('div', { style: { fontSize: '11px', opacity: 0.75 } }, '设置区（本地预览，下轮不生效）'),
+      h('div', { style: row },
+        h('span', null, 'M2 思考'),
+        ...modes.map(([value, label]) => h('label', {
+          key: value,
+          style: { display: 'inline-flex', alignItems: 'center', gap: '3px', cursor: 'pointer' },
+        },
+        h('input', {
+          type: 'radio',
+          name: 'cog1-thinking-' + String(props.sessionId || ''),
+          value,
+          checked: mode === value,
+          onChange: () => setMode(value),
+        }), label))),
+      h('div', { style: row },
+        h('span', null, '压力参考'),
+        h('input', {
+          type: 'range',
+          min: SLIDER_MIN,
+          max: SLIDER_MAX,
+          step: 500,
+          value: sliderValue,
+          'aria-label': '压力参考字数滑块（常用 5000–100000）',
+          onChange: (event) => setBudgetText(String(event.target.value)),
+          style: { flex: 1, minWidth: 0 },
+        }),
+        h('input', {
+          type: 'text',
+          inputMode: 'numeric',
+          value: budgetText,
+          'aria-label': '压力参考字数（2000–200000）',
+          onChange: (event) => setBudgetText(event.target.value),
+          style: { width: '64px', font: 'inherit', fontSize: '12px' },
+        }),
+        h('span', null, '字')),
+      budgetError !== '' && h('div', {
+        role: 'alert',
+        style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary, #d9534f)' },
+      }, budgetError),
+      h('div', { style: { fontSize: '11px', opacity: 0.75 } },
+        '滑块覆盖常用 ' + SLIDER_MIN + '–' + SLIDER_MAX + '，数字框覆盖完整范围；越界提示且不静默改值'),
+      h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary, #d9534f)' } }, disabledNote),
+      h('div', { style: { display: 'flex', gap: '6px' } },
+        h('button', {
+          type: 'button',
+          disabled: true,
+          title: disabledNote,
+          style: { font: 'inherit', fontSize: '12px', opacity: 0.5, cursor: 'not-allowed' },
+        }, '恢复默认'),
+        h('button', {
+          type: 'button',
+          disabled: true,
+          title: disabledNote,
+          style: { font: 'inherit', fontSize: '12px', opacity: 0.5, cursor: 'not-allowed' },
+        }, '应用'))),
+      h('div', {
+        style: {
+          borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.25))',
+          paddingTop: '8px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+          fontSize: '12px',
+        },
+      },
+      h('div', { style: { fontSize: '11px', opacity: 0.75 } }, '本轮状态（仅本地已知）'),
+      h('div', null, '开关 ', props.switchOn ? '开' : '关', ' · 运行 ', props.running ? '中' : '否'),
+      h('div', null, '思考档位 —（', PANEL_UNCONFIRMED, '）'),
+      h('div', null, '压力 — · 正文 — · 调用 —'),
+      h('div', { style: { fontSize: '11px', opacity: 0.75 } },
+        '本地刷新于 ', props.refreshedAt, '；双窗口冲突先刷新本地，Host 确认前不假报成功')))
+    }
+
+    /**
+     * The switch row: the user-owned Toggle plus a gear that pins the
+     * degraded settings panel. Hover or keyboard focus previews, moving into
+     * the panel keeps it open, the gear pins, Esc or outside click closes.
+     * The panel adds no `session.command()` call and no polling.
+     */
+    function ToggleWithPanel(props) {
+      const sessionId = props.sessionId
+      const [pinned, setPinned] = React.useState(false)
+      const [hovering, setHovering] = React.useState(false)
+      const [refreshedAt, setRefreshedAt] = React.useState('')
+      const wrapRef = React.useRef(null)
+      const open = pinned || hovering
+      const running = typeof props.useSession === 'function'
+        ? props.useSession((snapshot) => Boolean(snapshot && snapshot.running))
+        : false
+      const [switchOn, setSwitchOn] = React.useState(() => {
+        try {
+          return window.localStorage.getItem('cog1:switch:' + String(sessionId || '')) === 'on'
+        } catch { return false }
+      })
+
+      const refreshLocal = React.useCallback(() => {
+        // Dual-window conflicts refresh first: re-read the local mirror. The
+        // Host truth stays unconfirmed, so nothing here claims success.
+        try {
+          setSwitchOn(window.localStorage.getItem('cog1:switch:' + String(sessionId || '')) === 'on')
+        } catch { /* storage unavailable: keep the last known value */ }
+        const now = new Date()
+        const pad = (value) => String(value).padStart(2, '0')
+        setRefreshedAt(pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds()))
+      }, [sessionId])
+
+      // Esc closes without bubbling: the composer Esc-Esc stop sequence must
+      // never fire because a settings panel was open.
+      React.useEffect(() => {
+        if (!open) return undefined
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            setPinned(false)
+            setHovering(false)
+          }
+        }
+        window.addEventListener('keydown', onKey, true)
+        return () => { window.removeEventListener('keydown', onKey, true) }
+      }, [open])
+
+      // Clicking outside closes; clicks inside never reach here.
+      React.useEffect(() => {
+        if (!open) return undefined
+        const onOutside = (event) => {
+          const root = wrapRef.current
+          if (root && typeof root.contains === 'function' && !root.contains(event.target)) {
+            setPinned(false)
+            setHovering(false)
+          }
+        }
+        document.addEventListener('mousedown', onOutside)
+        return () => { document.removeEventListener('mousedown', onOutside) }
+      }, [open ])
+
+      return h('span', {
+        ref: wrapRef,
+        onMouseEnter: () => { refreshLocal(); setHovering(true) },
+        onMouseLeave: () => { setHovering(false) },
+        style: { position: 'relative', display: 'inline-flex', alignItems: 'center' },
+      },
+      h(Toggle, { ...props, runCommand: props.runCommand }),
+      h('button', {
+        type: 'button',
+        'aria-label': 'BreaSeek 设置（降级预览，尚未确认）',
+        'aria-expanded': open ? 'true' : 'false',
+        title: '设置预览（' + PANEL_UNCONFIRMED + '，不可回传）',
+        onClick: (event) => {
+          event.stopPropagation()
+          refreshLocal()
+          setPinned((value) => !value)
+        },
+        onFocus: () => { refreshLocal(); setHovering(true) },
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          height: '24px',
+          width: '24px',
+          marginLeft: '2px',
+          borderRadius: '999px',
+          border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35))',
+          background: open ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #4b7bec) 16%, transparent)' : 'transparent',
+          color: 'inherit',
+          fontSize: '12px',
+          cursor: 'pointer',
+          lineHeight: '1',
+        },
+      }, '⚙'),
+      open && h(SettingsPanel, {
+        sessionId,
+        switchOn,
+        running,
+        refreshedAt: refreshedAt === '' ? '—' : refreshedAt,
+      }))
+    }
+
     function Toggle(props) {
       const sessionId = props.sessionId
       const storageKey = 'cog1:switch:' + String(sessionId || '')
@@ -437,8 +703,8 @@ window.__ModuleLoader__.load({
         })
       }, [on, props, sessionId, storageKey])
 
-      const accent = 'var(--dsw-alias-accent, #4b7bec)'
-      const border = 'var(--dsw-alias-border, rgba(127,127,127,0.35))'
+      const accent = 'var(--dsw-alias-brand-primary, #4b7bec)'
+      const border = 'var(--dsw-alias-border-l2, rgba(127,127,127,0.35))'
       const failed = error !== ''
       const label = failed ? 'BreaSeek 出错' : on ? (running ? 'BreaSeek 运行中' : 'BreaSeek 开') : 'BreaSeek 关'
       return h('button', {
@@ -457,9 +723,9 @@ window.__ModuleLoader__.load({
           padding: '0 8px',
           marginRight: '4px',
           borderRadius: '999px',
-          border: `1px solid ${failed ? '#d9534f' : on ? accent : border}`,
-          background: on ? 'var(--dsw-alias-accent-subtle, rgba(75,123,236,0.14))' : 'transparent',
-          color: failed ? '#d9534f' : on ? accent : 'inherit',
+          border: `1px solid ${failed ? 'var(--dsw-alias-state-error-primary, #d9534f)' : on ? accent : border}`,
+          background: on ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #4b7bec) 16%, transparent)' : 'transparent',
+          color: failed ? 'var(--dsw-alias-state-error-primary, #d9534f)' : on ? accent : 'inherit',
           font: 'inherit',
           fontSize: '12px',
           lineHeight: '1',
@@ -471,7 +737,7 @@ window.__ModuleLoader__.load({
           width: '6px',
           height: '6px',
           borderRadius: '50%',
-          background: failed ? '#d9534f' : on ? 'currentColor' : 'var(--dsw-alias-border, rgba(127,127,127,0.5))',
+          background: failed ? 'var(--dsw-alias-state-error-primary, #d9534f)' : on ? 'currentColor' : 'var(--dsw-alias-border-l2, rgba(127,127,127,0.5))',
         },
       }), label, failed && error !== ''
         // A failure that only lives in a tooltip is invisible in practice, and
@@ -492,6 +758,7 @@ window.__ModuleLoader__.load({
         const report = {
           bundled: true, applied: false, sessions: false, injected: false, registered: false,
           toolView: false, chartEvents: false, chartNode: false, error: '', chartError: '',
+          settingsPanel: false, panelComms: '',
         }
         try { window.__COG1__ = report } catch { /* no window: nothing to report to */ }
 
@@ -500,8 +767,7 @@ window.__ModuleLoader__.load({
         // stale `undefined` would turn every click into "sessions service
         // unavailable" without any visible cause. A missing service must never
         // stop the switch from appearing either.
-        const resolveSessions = () => {
-          try {
+        const resolveSessions = () => {          try {
             let current
             if (typeof ctx.get === 'function') current = ctx.get('sessions')
             if (!current) current = ctx.sessions
@@ -529,8 +795,12 @@ window.__ModuleLoader__.load({
         }
 
         resolveSessions()
+        // NOTE: the panel inside ToggleWithPanel adds no session.command()
+        // call and no slash polling (degraded: read-back unconfirmed).
         const runCommand = (sessionId, line) => makeRunner(resolveSessions())(sessionId, line)
-        const ToggleWithRunner = (slotProps) => h(Toggle, { ...slotProps, runCommand })
+        const ToggleWithRunner = (slotProps) => h(ToggleWithPanel, { ...slotProps, runCommand })
+        report.settingsPanel = true
+        report.panelComms = 'degraded: settings read-back unconfirmed, write-back disabled, no slash polling'
 
         let dispose = null
         let disposeToolView = null
