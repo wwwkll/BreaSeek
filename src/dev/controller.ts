@@ -1328,6 +1328,9 @@ export class DevController {
     if (agent === undefined || !this.active.has(agent)) return
     const callId = String(exec?.callId ?? '')
     if (callId === '') return
+    // Programmatic material reads reuse the host tool pipeline (and therefore
+    // fire tools/*); they are not M1 evidence and must not pollute the stage.
+    if (callId.startsWith('cog1-material-')) return
     const turn = this.active.get(agent)!
     const name = String(exec?.name ?? '')
     const args = exec?.arguments
@@ -1375,6 +1378,7 @@ export class DevController {
     if (turn === undefined) return
     const callId = String(exec?.callId ?? '')
     if (callId === '') return
+    if (callId.startsWith('cog1-material-')) return
     const attempt = turn.pendingCalls.get(callId) ?? { name: String(exec?.name ?? ''), args: exec?.arguments }
     turn.pendingCalls.delete(callId)
     const isError = result?.isError === true
