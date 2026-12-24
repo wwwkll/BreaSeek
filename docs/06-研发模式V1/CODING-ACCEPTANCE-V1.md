@@ -1,6 +1,6 @@
 # CODING-ACCEPTANCE-V1 — 研发模式 V1 验收状态与 G7 清单
 
-**状态（2026-12-24，v3.44）　G7 未通过：npm CLI headless 真实模型下已跑通编码/材料任务、证据/指标、知识归档与跨会话复用；桌面真实宿主已验证 M2 start/review、任务 done 与指标落盘，并修复 review `finish` 被 `remaining` 静态否决的问题（需重启复测）；桌面 GUI、Continue 按钮、重启恢复与真实流事件未验收。** 本文只记录当前证据边界和需要在真实桌面 DSH 上完成的验收步骤，不把假宿主测试或 CLI headless 写成桌面验收。
+**状态（2026-12-24，v3.45）　G7 未通过：npm CLI headless 真实模型下已跑通编码/材料任务、证据/指标、知识归档与跨会话复用；桌面真实宿主已验证 M2 start/review、任务 done 与指标落盘，`remaining` 非空时 review `finish` 已于 `t-9cd098ea` 复测通过；**review 3 秒超时已实测导致一次 fallback，尚未修复**；桌面 GUI、Continue 按钮、重启恢复与真实流事件未验收。** 本文只记录当前证据边界和需要在真实桌面 DSH 上完成的验收步骤，不把假宿主测试或 CLI headless 写成桌面验收。
 
 **目录**
 
@@ -96,7 +96,14 @@
 - 任务 `t-124c501e`（“好几轮了…review 就没启动”）的 metrics：`m2.calls: start ok=true 1741ms、review ok=true 1950ms`、`m2.fallbacks: 1`；M1 回答到 fallback 通知约 1.99s（<3s，排除超时）。最终 stage 为 `accepted {text, fallback:true}`，无 review。
 - 根因：start 返回的 assignment 带 `remaining:["根据调查结论决定修复或验证 review 启动"]`；review 把 `remaining` 当 `actionable`，而 `finish` 要求 `actionable` 为空。M2 review 的回复（很可能为 `finish`）在写入前被判 `valid=false` 丢弃；fallback 收尾又覆盖 stage report，因此“M2 写了但没写进来”。原始 review 文本未落盘，无法进一步区分 `finish` 被拒还是回复形状无效。
 - v3.44 修复：`finish` 只要求 `delivered=true`，不再看 `actionable`；`remaining` 仅作为 start 的计划提示。新增回归测试（`dev-controller` 24 项、`dev-prompts` 断言）并同步设计样例。
-- 未验证：桌面需重启加载 v3.44 后复测同一 `remaining` 非空场景；真正无效的 JSON/形状仍走 fallback 且被拒原文尚未持久化。
+- **桌面复测（v3.44）**：任务 `t-9cd098ea` 的 start `remaining` 非空（两项），回答后 review 返回 `finish` 被接受，`fallbacks=0`、任务 `done`；`t-d72afd1f` 的 review 也正常落盘（2977ms）。
+- 未验证：真正无效的 JSON/形状仍走 fallback 且被拒原文尚未持久化；review 3 秒超时另见 3.4。
+
+### 3.4 桌面真实宿主 review 3 秒超时（未修复）
+
+- 任务 `t-5f1f7c6f`（“验证”）：metrics `review ok=false 3006ms reason="timeout: no planner reply within 3000ms"`、`fallbacks=1`，最终 `accepted {text, fallback:true}`。
+- 成功任务的 review 耗时已接近上限：`t-d72afd1f` 2977ms、`t-9cd098ea` 1941ms；start 也有 3258ms（上限 4000ms）。下限写死在 `src/dev/prompts.ts` 的 `M2_DEADLINE_MS`，`maxReviewMs` 未暴露为插件配置。
+- 下一步建议：将 review 截止放宽到 8–10 秒（start 相应放宽）或做成配置；修后需重启桌面并重测“验证/remaining 非空”两类任务。
 
 ## 4. 未实现与已知风险
 

@@ -310,6 +310,17 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 
 ---
 
+## v3.45（交付总结文档；桌面复测 remaining 修复，确认 review 超时问题）
+
+**新增 `CODING-DELIVERY-SUMMARY-2026-12-24.md`，汇总实现范围、修复、真实证据、未完成项与验证命令**（2026-12-24）
+
+- 桌面真实宿主复测：`t-9cd098ea` 的 start `remaining` 非空（两项），review 返回 `finish` 被接受，`fallbacks=0`、任务 `done`（start 3258ms、review 1941ms），验证 v3.44 修复。
+- 新确认问题：`t-5f1f7c6f`（“验证”）review 以 `timeout: no planner reply within 3000ms` 失败（3006ms，`fallbacks=1`）；成功任务 review 耗时 1192–2977ms，3 秒上限偏紧。下一步建议放宽 review/start 截止或配置化。
+- 跨会话发消息未交付：`send_message` 对普通会话 `session-11411aee…` 报 `no supported continuation state and cannot be resumed`；本机桌面自带 CLI 的 headless `--session-id` 可恢复普通会话，但用户已停止该方向，未发送消息。
+- 文档：新增交付总结并从 `docs/README.md` 导航；`CODING-ACCEPTANCE-V1.md` 补 3.3 复测与 3.4 超时记录；版本 `3.45.0`，`RUNTIME_BUILD` 同步。未改运行时代码；`dev-*` 仍为 150 项通过，`offline`/`sim`/`classify` 既有失败未变。
+
+---
+
 ## 证据边界
 
 - **v2.1–v3.29**：有逐轮迭代报告（`docs/04-迭代记录/`）、自动化测试基线（`load` 38 / `offline` 330 / `sim` 156）、以及验收与复核文档。确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断。
@@ -327,6 +338,7 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 - **v3.42**：CLI headless 真实模型下实现任务证据/指标落盘、知识归档在进程存活时成功；one-shot 退出会截断后台归档；跨会话复用与桌面知识归档未验收；G7 仍未通过；既有失败未消失。
 - **v3.43**：CLI headless 真实模型下第二个会话 M2 start/review 的 `shared` 收到上一会话知识，跨会话复用链路走通；失效/隔离/撤回、桌面归档与 G7 仍未验收；既有失败未消失。
 - **v3.44**：修复桌面 `t-124c501e` 暴露的 review `finish` 被静态 `remaining` 否决的问题；review 调用成功（`ok=true`）但校验失败时不再丢弃 finish；150 项 dev 测试通过；桌面需重启后复测；G7 其余项与真实模型异常回复仍未验收；既有失败未消失。
+- **v3.45**：桌面 `t-9cd098ea` 复测 remaining 非空 finish 被接受（`fallbacks=0`）；确认 review 3 秒超时（`t-5f1f7c6f`，3006ms）；新增交付总结文档并推送；跨会话发消息未交付；G7 仍未通过；既有失败未消失。
 - **未验证项**：真实模型复跑、真实浏览器截图、provider 缓存命中均需另行验收，详见 `docs/05-迭代总结/迭代总览.md` 第 5、7 节与 `docs/04-迭代记录/ITERATION-v3.33.md`。
 
 ## 相关文档

@@ -39,6 +39,7 @@ docs/
     ├── CODING-BASELINE-V1.md                 G0 基线测试、既有失败与复现命令
     ├── CODING-PROBES-V1.md                   G0 宿主 API 探针：命令、续写、事件、存储、SQLite
     ├── CODING-ACCEPTANCE-V1.md               G7 验收状态、真实宿主清单、未实现与风险（当前未执行）
+    ├── CODING-DELIVERY-SUMMARY-2026-12-24.md 交付总结：已实现、真实证据、未完成与下一步
     ├── coding-mode-v1.sql                    研发模式 V1 的 SQLite 设计
     ├── coding-mode-v1.check.mjs              数据库设计离线检查（16 项）
     ├── coding-prompts-v1.mjs                 提示词装配设计样例
@@ -81,6 +82,7 @@ docs/
 | [06-研发模式V1/CODING-BASELINE-V1.md](06-研发模式V1/CODING-BASELINE-V1.md) | G0 基线：四套测试与两套设计检查的实测结果、33 项既有失败及复现命令 | 冻结基线（2026-12-24，非全绿） |
 | [06-研发模式V1/CODING-PROBES-V1.md](06-研发模式V1/CODING-PROBES-V1.md) | G0 宿主 API 探针：命令与 followup、steer/取消、systemPrompt、工具事件配对、存储升版、node:sqlite、客户端回读 | 实测报告，含未验证项 |
 | [06-研发模式V1/CODING-ACCEPTANCE-V1.md](06-研发模式V1/CODING-ACCEPTANCE-V1.md) | G7 验收状态、已有确定性证据、真实宿主验收清单、未实现与风险 | G7 未通过；含 v3.40–v3.44 CLI headless 探针、G5 记录与 v3.44 review finish 修复记录 |
+| [06-研发模式V1/CODING-DELIVERY-SUMMARY-2026-12-24.md](06-研发模式V1/CODING-DELIVERY-SUMMARY-2026-12-24.md) | 交付总结：已实现范围、关键修复、真实宿主证据、未完成与复现验证 | 当前有效总结（v3.45，含 G7 未通过边界） |
 | [06-研发模式V1/coding-mode-v1.sql](06-研发模式V1/coding-mode-v1.sql) | 数据表、关联、版本控制、知识有效性查询 | 设计样本 |
 | [06-研发模式V1/coding-mode-v1.check.mjs](06-研发模式V1/coding-mode-v1.check.mjs) | SQLite 设计检查（16 项） | 可重复执行 |
 | [06-研发模式V1/coding-prompts-v1.mjs](06-研发模式V1/coding-prompts-v1.mjs) | 提示词装配与回复校验样例 | 可重复执行 |
@@ -97,7 +99,7 @@ node docs/06-研发模式V1/coding-prompts-v1.check.mjs   # 24 项：提示词�
 
 两套检查只用合成数据与内存数据库，不启动 DSH、不调用真实模型；真实宿主能力和提速效果仍需实测。
 
-阅读顺序：`CODING-MODE-V1.md` → `CODING-REVIEW-V1.md` → `CODING-PROMPTS-V1.md` → `CODING-CONTEXT-V1.md` → `CODING-MATERIALS-V1.md`；基线结果与既有失败见 `CODING-BASELINE-V1.md`，宿主能力与未验证项见 `CODING-PROBES-V1.md`，当前验收状态与 G7 清单见 `CODING-ACCEPTANCE-V1.md`；需要研究证据时回看 `CODING-RESEARCH-HANDOFF-2026-12-24.md`。
+阅读顺序：`CODING-MODE-V1.md` → `CODING-REVIEW-V1.md` → `CODING-PROMPTS-V1.md` → `CODING-CONTEXT-V1.md` → `CODING-MATERIALS-V1.md`；基线结果与既有失败见 `CODING-BASELINE-V1.md`，宿主能力与未验证项见 `CODING-PROBES-V1.md`，当前验收状态与 G7 清单见 `CODING-ACCEPTANCE-V1.md`；快速了解已交付内容、真实证据与未完成项看 `CODING-DELIVERY-SUMMARY-2026-12-24.md`；需要研究证据时回看 `CODING-RESEARCH-HANDOFF-2026-12-24.md`。
 
 ## 维护约定
 
