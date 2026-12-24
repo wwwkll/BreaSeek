@@ -32,6 +32,7 @@ import { registerWebImageTool } from './web-image.ts'
 import { VisualDraftStore } from './visual-draft.ts'
 import { DevController } from './dev/controller.ts'
 import { resolveSessionWorkspace } from './dev/scope.ts'
+import { readWorkspaceFileViaHost } from './dev/material-host.ts'
 
 export const name = 'cog-1'
 export { Config }
@@ -147,6 +148,8 @@ export function apply(ctx: any, rawConfig: any): void {
       if (!result.ok) throw new Error(result.error)
       return result.scope
     },
+    readMaterialText: (agent: unknown, relpath: string, signal?: AbortSignal) =>
+      readWorkspaceFileViaHost(ctx.tools, agent, relpath, signal),
   })
   ctx.effect(() => dev.attach(), 'cog-1: coding mode controller')
   ctx.effect(() => ctx.systemPrompt.section({

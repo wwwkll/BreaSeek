@@ -100,7 +100,7 @@ import type {
 
 type Log = (message: string, ...args: unknown[]) => void
 
-export const RUNTIME_BUILD = 'BreaSeek 2026-12-24 v3.37 coding-mode-g6-advice-metrics'
+export const RUNTIME_BUILD = 'BreaSeek 2026-12-24 v3.38 coding-mode-g6-materials-files'
 
 /** Ablation: a deliberately non-creative planner contract. */
 const FIXED_PLAN_PROMPT = `You are a task splitter. Split the user's request into 4 sequential parts and execute them in order.

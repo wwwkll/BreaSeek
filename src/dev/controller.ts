@@ -32,6 +32,9 @@ import { AdviceGate, acceptAdvice, adviceData, scopeOutsideSignal, writeConflict
 import type { AdviceSignal } from './advice.ts'
 import { collectTaskMetrics, writeTaskMetrics } from './metrics.ts'
 import type { M2CallMetric, MetricsHints, TaskMetricsRecord } from './metrics.ts'
+import { collectFileMaterials } from './material-runtime.ts'
+import type { ReadMaterialResult } from './material-runtime.ts'
+import { materialWindow } from './materials.ts'
 
 export interface WorkspaceInfo {
   kind: 'git' | 'dir'
@@ -56,6 +59,8 @@ export interface DevControllerOptions {
   maxReviewMs?: number
   /** Set false in non-knowledge tests so archive M2 calls do not consume scripted replies. */
   archiveKnowledge?: boolean
+  /** Policy-checked reader for explicit user-mentioned files (plugin wires ctx.tools.execute). */
+  readMaterialText?: (agent: any, relpath: string, signal?: AbortSignal) => Promise<ReadMaterialResult>
 }
 
 interface ToolAttempt {
@@ -105,6 +110,11 @@ interface DevTurn {
   adviceGate?: AdviceGate
   /** Last observed read/change digest per relpath, for write-conflict signals. */
   reads?: Map<string, { eid: string; digest: string }>
+  /** Explicit-file material snapshot for this task (G6 partial). */
+  materialDocs?: any[]
+  materialView?: any
+  /** Blocks already read in this task, so a later decision does not re-fetch them. */
+  materialSeen?: Map<string, Set<string>>
 }
 
 interface PendingResume {
@@ -478,6 +488,102 @@ export class DevController {
       facts.push({ id: obs.eid, wid: obs.wid, kind: obs.kind, note: obs.note, location: files[0]?.relpath, status: obs.outcome })
     }
     return facts
+  }
+
+  /** Collect explicit file materials; no reader configured means no material snapshot. */
+  private async collectMaterials(agent: any, workspaceRoot: string, texts: string[], signal?: AbortSignal): Promise<any[]> {
+    if (this.options.readMaterialText === undefined) return []
+    const text = texts.filter(part => typeof part === 'string' && part.trim() !== '').join('\n')
+    if (text.trim() === '') return []
+    try {
+      const collected = await collectFileMaterials({
+        text, workspaceRoot,
+        readText: (relpath, readSignal) => this.options.readMaterialText!(agent, relpath, readSignal ?? signal),
+        signal,
+      })
+      if (collected.gaps.length > 0) this.log('coding material gaps: %s', collected.gaps.join('; '))
+      return collected.docs
+    } catch (error) {
+      this.log('coding material collection skipped: %s', String((error as Error)?.message ?? error))
+      return []
+    }
+  }
+
+  /** Remember already-delivered passages per document so later windows prefetch them. */
+  private rememberMaterialView(turn: DevTurn, view: any): void {
+    if (view === null || typeof view !== 'object' || !Array.isArray(view.docs)) return
+    const seen = turn.materialSeen ?? new Map<string, Set<string>>()
+    turn.materialSeen = seen
+    for (const doc of view.docs) {
+      const set = seen.get(String(doc.id)) ?? new Set<string>()
+      for (const passage of doc.passages ?? []) set.add(String(passage.id))
+      seen.set(String(doc.id), set)
+    }
+  }
+
+  /**
+   * Run one start/review M2 decision with material-window support. A valid
+   * `need_materials` gets exactly one batch from already-authorized passages and
+   * one retry within the same deadline; callers reject a final need_materials.
+   * `materialWindow`'s owner is per-decision; a retry reuses the same window so
+   * the read budget cannot reset.
+   */
+  private async planWithMaterials(agent: any, turn: DevTurn, input: {
+    op: 'start' | 'review'; event: any; baseData: any; allow: any; deadlineMs: number
+    docs: any[]; epoch: number; planRev: number; sid: string; signal?: AbortSignal
+  }): Promise<{ outcome: any; reply: any; view: any; allow: any }> {
+    const startedAt = Date.now()
+    const docs = input.docs
+    let outcome: any
+    let reply: any
+    let view: any
+    let allow: any = input.allow
+    let window: any
+    let current: any
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const remainingMs = input.deadlineMs - (Date.now() - startedAt)
+      if (remainingMs < 150) break
+      if (docs.length > 0 && attempt === 0) {
+        try {
+          current = {
+            devMode: true, stopped: false, expired: false, revoked: false, op: input.op,
+            ownerKey: turn.ownerKey, tid: turn.task.tid, epoch: input.epoch, sid: input.sid,
+            planRev: input.planRev, sourceRev: 0, decisionId: `mat-${globalThis.crypto.randomUUID()}`,
+          }
+          // Prefetch blocks already read earlier in this task, plus each doc's
+          // initial blocks; unread blocks still require a need_materials batch.
+          const windowDocs = docs.map(doc => ({
+            ...doc,
+            initial: [...new Set([...(doc.initial ?? []), ...(turn.materialSeen?.get(String(doc.id)) ?? [])])],
+          }))
+          window = materialWindow(current, windowDocs, {
+            objectiveKnown: true, requirementSource: 'selected', usedDecisions: new Set<string>(),
+          })
+          view = window.view(current)
+        } catch (error) {
+          this.log('coding material window skipped: %s', String((error as Error)?.message ?? error))
+          window = undefined
+          current = undefined
+          view = undefined
+        }
+      }
+      const data = docs.length > 0 && view !== undefined ? { ...input.baseData, materials: view } : input.baseData
+      allow = docs.length > 0 && view !== undefined ? { ...input.allow, materials: view } : input.allow
+      const packet = makeM2(input.event, data, { remainingMs })
+      if (packet === null) { outcome = { ok: false, reason: 'planning deadline exhausted' }; reply = undefined; break }
+      outcome = await this.callM2(agent, packet, input.signal, turn.task.tid)
+      reply = outcome?.ok === true ? parseReply(outcome.text) : undefined
+      if (reply?.decision !== 'need_materials') break
+      if (window === undefined || current === undefined || !checkReply(input.op, reply, allow)) break
+      try {
+        view = window.read(current, reply)
+      } catch (error) {
+        this.log('coding material read rejected: %s', String((error as Error)?.message ?? error))
+        break
+      }
+    }
+    if (view !== undefined) this.rememberMaterialView(turn, view)
+    return { outcome: outcome ?? { ok: false, reason: 'planning deadline exhausted' }, reply, view, allow }
   }
 
   /** Controller-side timing/usage hints; persisted metrics are built from DB + these. */
@@ -1060,6 +1166,8 @@ export class DevController {
       return turn
     }
     const shared = this.sharedFor(bound)
+    const materialDocs = await this.collectMaterials(agent, bound.root, [goal, ...pending.map(input => input.body)], payload.signal)
+    turn.materialDocs = materialDocs
     const event = { op: 'start', devMode: true, changed: pending.length > 0, first: !hadStage, init: false }
     const data = {
       request: goal,
@@ -1071,13 +1179,17 @@ export class DevController {
       activeTopics: [],
       newInputs: pending.map(input => ({ seq: input.seq, text: input.body })),
     }
-    const packet = makeM2(event, data)
-    const outcome = packet === null ? { ok: false, reason: 'planning deadline exhausted' } : await this.callM2(agent, packet, payload.signal, task.tid)
-    let reply: any
-    if (outcome?.ok === true) reply = parseReply(outcome.text)
-    if (outcome?.ok !== true || reply === undefined || !checkReply('start', reply, {
+    const allowBase = {
       workspaceIds: [bound.wid], kinds: ['investigate', 'implement', 'fix', 'verify'], evidenceIds: [], devMode: true,
-    })) {
+    }
+    const planned = await this.planWithMaterials(agent, turn, {
+      op: 'start', event, baseData: data, allow: allowBase,
+      deadlineMs: this.options.maxStartMs ?? 4000, docs: materialDocs,
+      epoch: task.epoch, planRev: task.planRev, sid: 'pending', signal: payload.signal,
+    })
+    const outcome = planned.outcome
+    let reply: any = planned.reply
+    if (outcome?.ok !== true || reply === undefined || reply.decision === 'need_materials' || !checkReply('start', reply, planned.allow)) {
       turn.fallback = true
       turn.fallbackUsed = true
       turn.fallbackNotice = () => this.fallbackNotice(turn)
@@ -1117,9 +1229,13 @@ export class DevController {
     turn.stage = stage!
     turn.assignment = assignment
     turn.final = assignment.remaining.length === 0
+    turn.materialView = planned.view
     turn.notice = makeM1({
       op: 'assign', devMode: true, first: !hadStage, changed: target === 'changed', final: turn.final,
-    }, { assignment, facts: this.sharedFacts(shared, bound.wid), gaps: [], ledger: this.ledgerFor(turn, [], pending) })!.notice
+    }, {
+      assignment, facts: this.sharedFacts(shared, bound.wid), gaps: [], ledger: this.ledgerFor(turn, [], pending),
+      ...(planned.view === undefined ? {} : { materials: planned.view }),
+    })!.notice
     turn.fallbackNotice = () => this.fallbackNotice(turn)
     return turn
   }
@@ -1428,6 +1544,9 @@ export class DevController {
       unverified: [],
       evidenceIds: facts.map(fact => fact.id),
     }
+    const goalText = this.goalFor(task.tid, turn.request)
+    const materialDocs = await this.collectMaterials(agent, turn.workspace.root, [goalText, ...pending.map(input => input.body)], payload.signal)
+    turn.materialDocs = materialDocs
     const event = { op: 'review', devMode: true, changed: pending.length > 0, final: turn.final, init: false }
     const data = {
       request: turn.request,
@@ -1441,10 +1560,25 @@ export class DevController {
       assignment: turn.assignment,
       handoff,
     }
-    const packet = makeM2(event, data)
-    const outcome = packet === null ? { ok: false, reason: 'review deadline exhausted' } : await this.callM2(agent, packet, payload.signal, task.tid)
-    let reply: any
-    if (outcome?.ok === true) reply = parseReply(outcome.text)
+    const remaining = Array.isArray(turn.assignment.remaining) ? turn.assignment.remaining : []
+    const allowBase = {
+      workspaceIds: [turn.workspace.wid],
+      kinds: ['investigate', 'implement', 'fix', 'verify'],
+      evidenceIds: facts.map(fact => fact.id),
+      delivered: text !== '',
+      actionable: remaining,
+      stageMet: true,
+      newAction: true,
+      devMode: true,
+    }
+    const planned = await this.planWithMaterials(agent, turn, {
+      op: 'review', event, baseData: data, allow: allowBase,
+      deadlineMs: this.options.maxReviewMs ?? 3000, docs: materialDocs,
+      epoch: turn.epoch, planRev: turn.planRev, sid: turn.stage.sid, signal: payload.signal,
+    })
+    const outcome = planned.outcome
+    let reply: any = planned.reply
+    turn.materialView = planned.view
     const current = store.getTask(task.tid)!
     const sent = {
       ownerKey: turn.ownerKey, tid: task.tid, epoch: turn.epoch, planRev: turn.planRev, sid: turn.stage.sid,
@@ -1459,19 +1593,8 @@ export class DevController {
       planRev: current.planRev, sid: turn.stage.sid, inputSeq: current.inputSeq, evidenceRev: facts.length,
       open: current.state === 'open', acceptedSid: turn.stage.sid, acceptedSnapshot: 'report', baseRev: 0,
     }
-    const remaining = Array.isArray(turn.assignment.remaining) ? turn.assignment.remaining : []
-    const allowed = {
-      workspaceIds: [turn.workspace.wid],
-      kinds: ['investigate', 'implement', 'fix', 'verify'],
-      evidenceIds: facts.map(fact => fact.id),
-      delivered: text !== '',
-      actionable: remaining,
-      stageMet: true,
-      newAction: true,
-      devMode: true,
-    }
-    const valid = outcome?.ok === true && reply !== undefined &&
-      (reply.decision === 'need_materials' ? false : checkReply('review', reply, allowed)) &&
+    const valid = outcome?.ok === true && reply !== undefined && reply.decision !== 'need_materials' &&
+      checkReply('review', reply, planned.allow) &&
       acceptResult('review', sent, now)
     if (!valid) {
       if (current.inputSeq !== turn.inputSeq) {
@@ -1546,7 +1669,11 @@ export class DevController {
       turn.requestId = `m2-${globalThis.crypto.randomUUID()}`
       const notice = makeM1({
         op: 'assign', devMode: true, first: false, changed: target === 'changed', final: turn.final,
-      }, { assignment: next, facts: [...facts, ...this.sharedFacts(shared, turn.workspace.wid)], gaps: [], ledger: this.ledgerFor(turn, facts, pending) })!.notice
+      }, {
+        assignment: next, facts: [...facts, ...this.sharedFacts(shared, turn.workspace.wid)], gaps: [],
+        ledger: this.ledgerFor(turn, facts, pending),
+        ...(planned.view === undefined ? {} : { materials: planned.view }),
+      })!.notice
       const msg = internalControl(0, 1, notice, 'COG-1 coding next stage')
       try { agent.steer?.(msg) } catch (error) { this.log('coding steer failed: %s', String((error as Error)?.message ?? error)) }
     }
