@@ -1,6 +1,6 @@
 # CODING-ACCEPTANCE-V1 — 研发模式 V1 验收状态与 G7 清单
 
-**状态（2026-12-24，v3.41）　G7 未通过：npm CLI headless 真实模型下已跑通编码任务与显式文件材料任务；桌面 GUI、Continue 按钮、重启恢复与真实流事件未验收。** 本文只记录当前证据边界和需要在真实桌面 DSH 上完成的验收步骤，不把假宿主测试或 CLI headless 写成桌面验收。
+**状态（2026-12-24，v3.42）　G7 未通过：npm CLI headless 真实模型下已跑通编码/材料任务，并验证实现任务的证据、指标与知识归档；桌面 GUI、Continue 按钮、重启恢复与真实流事件未验收。** 本文只记录当前证据边界和需要在真实桌面 DSH 上完成的验收步骤，不把假宿主测试或 CLI headless 写成桌面验收。
 
 **目录**
 
@@ -30,7 +30,7 @@
 | `test/dev-material-runtime` | 13/13 | 显式路径提取、分块、失败/截断文档、注入 reader、`file_path`+meta 分页、batch 与核心单次 execute 两种 facade | 桌面 `ctx.tools` 的具体 facade |
 | `test/dev-controller` | 23/23 | 阶段循环、Continue、插话、归档、提醒、材料 `need_materials`、Continue 材料恢复、M2 路由/effort 重试、`session/event` 文本兜底 | 真实主机监听器顺序、真实模型/宿主 |
 | `test/dev-planner` | 2/2 | M2 字符串 content → ContentBlock[] 规范化、块数组保持不变 | 真实 provider 线协议 |
-| npm CLI headless 真实探针（v3.41，非桌面） | 部分通过 | 真实 Cordis 加载、研究注入、真实模型下只读核实与材料任务 `done`、M2 start/review、证据过滤、核心单次 `execute` 材料代读 | 桌面 GUI、Continue/重启、真实流事件、知识/提醒、真实提速 |
+| npm CLI headless 真实探针（v3.41–v3.42，非桌面） | 部分通过 | 真实 Cordis 加载、研究注入、真实模型下只读/材料/实现任务 `done`、M2 start/review、证据过滤、材料代读、指标与知识归档（进程存活时） | 桌面 GUI、Continue/重启、真实流事件、跨会话真实复用、提醒、真实提速、one-shot 退出时的归档 |
 | `test/dev-plugin-apply` | 6/6 | 假 Cordis 宿主上真实 `apply()` 的双章节/工具/命令/监听器注册、模式门控与注销 | 真实 Cordis 生命周期、依赖注入、UI |
 | `offline` / `sim` / `classify` | 15 / 14 / 4 失败 | 与 G0 基线一致，未新增失败 | 既有失败已修复 |
 | 设计检查 | 16/16、24/24 | SQL 与提示词装配离线自洽 | 真实运行 |
@@ -83,6 +83,13 @@
   - 研究模式：`alwaysOn` 下注入 `【开篇硬约束 · COG-1】` 并正常回答。
 - 结论：CLI 真实宿主证据覆盖“插件加载 + 研究注入 + 真实编码任务/材料任务交付 + 证据过滤”；**仍不能记作 G7 通过**：桌面随包版本、UI 模式切换、Continue 按钮、重启恢复、真实流事件、知识归档/提醒与真实提速未验收。
 
+### 3.2 真实 CLI headless 的 G5 证据（v3.42）
+
+- 实现任务（`notes.txt`）：`task=done`、stage `implement:accepted`、证据 3 条（test/change/test）、`observed_file`/`file_state` 与 `metrics/<tid>.json` 落盘；指标总时长 5.4s，M2 start 898ms、review 688ms。
+- 知识归档：第二个实现任务（`notes2.txt`）让进程在 turn-stopping 后多存活 12s，`knowledge` 出现 1 条 `published`，`evidence_ref` 关联写入与回读两条证据；证明真实模型下 CAPTURE/CURATE 可走通。
+- **one-shot 限制**：不额外等待时，headless 进程在复核结束后退出，后台归档被截断，`knowledge` 为空（首个任务）。桌面常驻宿主应可继续，但未验证；本轮未改“归档不阻塞交付”。
+- 未验证：会话 B 的 M2 start 是否真实收到该知识（跨会话复用）、桌面归档、提醒/指标对照与真实提速。
+
 ## 4. 未实现与已知风险
 
 - **资料范围**：附件（图片/Office/PDF）、目录、URL、知识目录未接入；显式文件之外不解析用户意图。
@@ -93,6 +100,7 @@
 - **主题键**：`knowledgeTopic` 按目标文本规范化（96 字符截断、无哈希）；措辞不同的同一业务主题不会自动归并。
 - **材料**：长文件分块与初始/补读预算为 6000/6000 字符；`materialSeen` 以 `D1..` 编号记忆，若用户中途改口增加/减少文件导致编号变化，可能重复/漏预取；Continue/恢复会从任务真实用户输入重建材料，但已读块记忆不持久化，长文件在恢复后可能需要再次补读；中断恢复只在材料完整时注入 `M1.DOCUMENT`。
 - **指标**：M1 用量仅最后一次流尝试；测试时钟固定时耗时为 0；跨重启不合并历史。
+- **归档时机**：归档为后台任务，不阻塞复核/交付；headless 一次性进程在复核后立即退出会截断 CAPTURE/CURATE（实测首个任务 `knowledge=0`，进程存活 12s 后才发布）。桌面常驻时是否足够完成未验证；若需保证一次性运行归档，需在最终 finish 增加有界等待或退出前 flush。
 - **多实例**：owner 锁基于锁文件 PID；未做真实跨进程并发/陈旧锁竞争验收。
 
 ## 5. 证据记录模板

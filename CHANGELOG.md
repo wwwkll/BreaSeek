@@ -276,6 +276,17 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 
 ---
 
+## v3.42（真实 CLI headless 的 G5 归档与指标证据；记录 one-shot 退出丢失归档）
+
+**真实模型下实现任务完成、证据与指标落盘、知识归档成功；同时发现 headless 一次性进程退出会截断后台归档**（2026-12-24）
+
+- 真实实现任务（创建 `notes.txt`）：`task=done`、stage `implement:accepted`、证据 3 条（`test`/`change`/`test`）、`observed_file`/`file_state` 与 `metrics/<tid>.json` 落盘；指标记录总时长 5.4s、M2 start 898ms / review 688ms（真实等待与用量）。
+- 真实知识归档：第二个实现任务（创建 `notes2.txt`）让进程在 turn-stopping 后多存活 12s，随后 `knowledge` 出现 1 条 `published`（topic/body/applicable），`evidence_ref` 关联写入与回读两条证据；说明 CAPTURE/CURATE 在真实模型与真实宿主上可走通。
+- **已知限制（headless one-shot）**：不额外等待时，进程在复核结束后立即退出，后台归档的 M2 调用被截断，`knowledge` 为空（首个 `notes.txt` 任务即如此）。桌面宿主常驻时会继续；本轮未改“归档不阻塞交付”的设计，也未在桌面验证。
+- **仍未验证**：跨会话真实复用（会话 B 的 M2 start 是否实际收到该知识）、桌面知识归档、提醒/指标对照与真实提速；G7 桌面验收未通过。测试仍为 `dev-*` 149 项通过；既有 `offline`/`sim`/`classify` 失败未消失。临时 `DSH_HOME` 与检查脚本已删除。
+
+---
+
 ## 证据边界
 
 - **v2.1–v3.29**：有逐轮迭代报告（`docs/04-迭代记录/`）、自动化测试基线（`load` 38 / `offline` 330 / `sim` 156）、以及验收与复核文档。确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断。
@@ -290,6 +301,7 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 - **v3.39**：Continue/恢复携带显式文件材料；仍为假宿主/注入 reader 验证，真实宿主 `read` 与材料窗口未验证；附件/目录/URL 未做；G7 未完成；既有失败未消失。
 - **v3.40**：首次 npm CLI headless 真实宿主探针；研究模式真实注入；编码模式暴露并修复 M2 路由与 effort 不支持问题，但 M2 transport 未打通，真实编码任务仍回退，G7 不通过；桌面 GUI 未验收；既有失败未消失。
 - **v3.41**：修 M2 字符串 content 根因后，CLI headless 真实模型下编码任务与显式文件材料任务均 `done`（含 M2 start/review、证据、review finish）；仍为 CLI headless + 测试 hook，不是桌面验收；Continue/重启/真实流事件/知识提醒与提速未验收；G7 仍未通过；既有失败未消失。
+- **v3.42**：CLI headless 真实模型下实现任务证据/指标落盘、知识归档在进程存活时成功；one-shot 退出会截断后台归档；跨会话复用与桌面知识归档未验收；G7 仍未通过；既有失败未消失。
 - **未验证项**：真实模型复跑、真实浏览器截图、provider 缓存命中均需另行验收，详见 `docs/05-迭代总结/迭代总览.md` 第 5、7 节与 `docs/04-迭代记录/ITERATION-v3.33.md`。
 
 ## 相关文档
