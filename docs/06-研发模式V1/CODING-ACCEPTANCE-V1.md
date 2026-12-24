@@ -29,6 +29,7 @@
 | `test/dev-advice` | 7/7 | 信号检测、提示校验与预算、指标计算/落盘 | 真实 M2.ADVISE、真实冲突时机 |
 | `test/dev-material-runtime` | 9/9 | 显式路径提取、分块、失败/截断文档、注入 reader、宿主编排失败路径 | 真实 `read` schema 与 `ctx.tools.execute` |
 | `test/dev-controller` | 18/18 | 阶段循环、Continue、插话、归档、提醒、材料 `need_materials` 与指标 | 真实主机监听器顺序、真实模型/宿主 |
+| `test/dev-plugin-apply` | 6/6 | 假 Cordis 宿主上真实 `apply()` 的双章节/工具/命令/监听器注册、模式门控与注销 | 真实 Cordis 生命周期、依赖注入、UI |
 | `offline` / `sim` / `classify` | 15 / 14 / 4 失败 | 与 G0 基线一致，未新增失败 | 既有失败已修复 |
 | 设计检查 | 16/16、24/24 | SQL 与提示词装配离线自洽 | 真实运行 |
 
