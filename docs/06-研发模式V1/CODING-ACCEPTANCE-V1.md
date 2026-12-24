@@ -1,6 +1,6 @@
 # CODING-ACCEPTANCE-V1 — 研发模式 V1 验收状态与 G7 清单
 
-**状态（2026-12-24，v3.42）　G7 未通过：npm CLI headless 真实模型下已跑通编码/材料任务，并验证实现任务的证据、指标与知识归档；桌面 GUI、Continue 按钮、重启恢复与真实流事件未验收。** 本文只记录当前证据边界和需要在真实桌面 DSH 上完成的验收步骤，不把假宿主测试或 CLI headless 写成桌面验收。
+**状态（2026-12-24，v3.43）　G7 未通过：npm CLI headless 真实模型下已跑通编码/材料任务、证据/指标、知识归档与跨会话复用；桌面 GUI、Continue 按钮、重启恢复与真实流事件未验收。** 本文只记录当前证据边界和需要在真实桌面 DSH 上完成的验收步骤，不把假宿主测试或 CLI headless 写成桌面验收。
 
 **目录**
 
@@ -30,7 +30,7 @@
 | `test/dev-material-runtime` | 13/13 | 显式路径提取、分块、失败/截断文档、注入 reader、`file_path`+meta 分页、batch 与核心单次 execute 两种 facade | 桌面 `ctx.tools` 的具体 facade |
 | `test/dev-controller` | 23/23 | 阶段循环、Continue、插话、归档、提醒、材料 `need_materials`、Continue 材料恢复、M2 路由/effort 重试、`session/event` 文本兜底 | 真实主机监听器顺序、真实模型/宿主 |
 | `test/dev-planner` | 2/2 | M2 字符串 content → ContentBlock[] 规范化、块数组保持不变 | 真实 provider 线协议 |
-| npm CLI headless 真实探针（v3.41–v3.42，非桌面） | 部分通过 | 真实 Cordis 加载、研究注入、真实模型下只读/材料/实现任务 `done`、M2 start/review、证据过滤、材料代读、指标与知识归档（进程存活时） | 桌面 GUI、Continue/重启、真实流事件、跨会话真实复用、提醒、真实提速、one-shot 退出时的归档 |
+| npm CLI headless 真实探针（v3.41–v3.43，非桌面） | 部分通过 | 真实 Cordis 加载、研究注入、真实模型下只读/材料/实现任务 `done`、M2 start/review、证据过滤、材料代读、指标、知识归档（进程存活时）与跨会话进入 M2 `shared` | 桌面 GUI、Continue/重启、真实流事件、知识失效/隔离/撤回、提醒、真实提速、one-shot 退出时的归档 |
 | `test/dev-plugin-apply` | 6/6 | 假 Cordis 宿主上真实 `apply()` 的双章节/工具/命令/监听器注册、模式门控与注销 | 真实 Cordis 生命周期、依赖注入、UI |
 | `offline` / `sim` / `classify` | 15 / 14 / 4 失败 | 与 G0 基线一致，未新增失败 | 既有失败已修复 |
 | 设计检查 | 16/16、24/24 | SQL 与提示词装配离线自洽 | 真实运行 |
@@ -88,7 +88,8 @@
 - 实现任务（`notes.txt`）：`task=done`、stage `implement:accepted`、证据 3 条（test/change/test）、`observed_file`/`file_state` 与 `metrics/<tid>.json` 落盘；指标总时长 5.4s，M2 start 898ms、review 688ms。
 - 知识归档：第二个实现任务（`notes2.txt`）让进程在 turn-stopping 后多存活 12s，`knowledge` 出现 1 条 `published`，`evidence_ref` 关联写入与回读两条证据；证明真实模型下 CAPTURE/CURATE 可走通。
 - **one-shot 限制**：不额外等待时，headless 进程在复核结束后退出，后台归档被截断，`knowledge` 为空（首个任务）。桌面常驻宿主应可继续，但未验证；本轮未改“归档不阻塞交付”。
-- 未验证：会话 B 的 M2 start 是否真实收到该知识（跨会话复用）、桌面归档、提醒/指标对照与真实提速。
+- **跨会话复用（v3.43）**：会话 B（同工作区）的 M2 start/review 请求中 `shared` 实际收到会话 A 的知识（topic/body/applicable/evidenceIds 完整），M1 随后完成 `config.json` 修改。
+- 未验证：知识失效/文件变化后的隐藏、撤回/关闭/其他工作区隔离、桌面归档、提醒/指标对照与真实提速；Continue/重启/真实流事件仍待桌面验收。
 
 ## 4. 未实现与已知风险
 
