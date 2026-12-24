@@ -19,7 +19,7 @@ import { Config, resolveConfig } from './config.ts'
 import { Orchestrator, RUNTIME_BUILD } from './orchestrator.ts'
 import { SerialOrchestrator } from './serial.ts'
 import { Tracer } from './trace.ts'
-import { describe, hydrate, hydrateSettingsTable, isOn, getSessionSettings, markSettingsPersisted, requestFor, snapshot, snapshotSettingsTable, subscribe, subscribeSettings } from './switch.ts'
+import { describe, hydrate, hydrateSettingsTable, isOn, getSessionSettings, markSettingsPersisted, requestFor, resetSessionSettings, snapshot, snapshotSettingsTable, subscribe, subscribeSettings, updateSessionSettings } from './switch.ts'
 import { bindWorkflows, createWorkflow } from './workflows.ts'
 import type { Workflow } from './workflows.ts'
 import { inspect } from './diagnostics.ts'
@@ -175,16 +175,17 @@ export function apply(ctx: any, rawConfig: any): void {
    *   transcript. No `wire.view` projection is declared by this plugin and no
    *   remote-command bridge is reachable from its Client context
    *   (`ctx`: `slots` + `uiConversation` + `sessions` only).
-   * - Consequence: the floating panel runs degraded — the settings area shows
-   *   "尚未确认", Apply/Reset controls are disabled, there is no slash-command
-   *   polling, and the status area only shows locally known state ('—'
-   *   otherwise). See `client.js` (`PANEL_COMMS_DEGRADED`).
+   * - Consequence: the floating panel writes through `/cog1 set …` and
+   *   `/cog1 reset`; Apply/Reset are live, values reach the Host and take
+   *   effect from the next turn, but the Client cannot read them back. The
+   *   panel therefore shows local values, never claims a value was saved, and
+   *   keeps diagnostics folded. See `client.js` (`SettingsPanel`).
    */
   const settingsComms = {
     bidirectional: false,
-    panelMode: 'degraded',
+    panelMode: 'command-write',
     readBack: 'unconfirmed',
-    reason: 'only session.command() is Client-callable (transcript-visible, no read-back); '
+    reason: 'session.command() carries panel writes (transcript-visible, no read-back); '
       + 'no per-session authorized settings/state channel verified (dsh 0.2.2-rc.5)',
   }
 
@@ -474,7 +475,7 @@ export function apply(ctx: any, rawConfig: any): void {
     ctx.effect(() => commands.register({
       name: 'cog1',
       description: 'Arm or disarm COG-1 for the next turn; `state` returns JSON for the composer toggle.',
-      input: { hint: 'on | off | status | state | inspect | client <step>' },
+      input: { hint: 'on | off | status | state | inspect | set thinking <mode> [budget <chars>] | reset | client <step>' },
       handler: (invocation: { agent?: { id?: string }; rawInput?: string }) => {
         const sessionId = String(invocation.agent?.id ?? '')
         const argument = String(invocation.rawInput ?? '').trim().toLowerCase()
@@ -488,10 +489,39 @@ export function apply(ctx: any, rawConfig: any): void {
         if (argument === 'state') {
           // Machine-readable face used by the toggle. Keep the shape stable.
           const state = describe(sessionId)
-          return { kind: 'success', text: JSON.stringify({ ...state, workflow: workflow === undefined ? 'off' : workflow.name }) }
+          return { kind: 'success', text: JSON.stringify({ ...state, workflow: workflow === undefined ? 'off' : workflow.name, settings: getSessionSettings(sessionId) }) }
         }
         if (argument === 'inspect') {
           return { kind: 'success', text: JSON.stringify(inspectOf(invocation.agent)) }
+        }
+        if (argument === 'set' || argument.startsWith('set ')) {
+          // Panel writes travel through the only Client-callable channel.
+          // Pair tokens so one command can change both fields atomically.
+          const tokens = argument.split(/\s+/).slice(1)
+          const patch: { m2ThinkingMode?: string; answerBudgetChars?: number } = {}
+          for (let index = 0; index < tokens.length; index += 2) {
+            const key = tokens[index]
+            const value = tokens[index + 1]
+            if (value === undefined) {
+              return { kind: 'error', text: 'usage: /cog1 set thinking off|key|full | /cog1 set budget <2000-200000>' }
+            }
+            if (key === 'thinking') patch.m2ThinkingMode = value
+            else if (key === 'budget') patch.answerBudgetChars = Number(value)
+            else {
+              return { kind: 'error', text: 'usage: /cog1 set thinking off|key|full | /cog1 set budget <2000-200000>' }
+            }
+          }
+          if (Object.keys(patch).length === 0) {
+            return { kind: 'error', text: 'usage: /cog1 set thinking off|key|full | /cog1 set budget <2000-200000>' }
+          }
+          const outcome = updateSessionSettings(sessionId, patch)
+          return outcome.ok
+            ? { kind: 'success', text: 'COG-1 settings applied for the next turn.' }
+            : { kind: 'error', text: outcome.error }
+        }
+        if (argument === 'reset') {
+          resetSessionSettings(sessionId)
+          return { kind: 'success', text: 'COG-1 settings reset: pressure reference inherits the configured value.' }
         }
         if (argument === '' || argument === 'status') {
           const state = describe(sessionId)
@@ -503,7 +533,7 @@ export function apply(ctx: any, rawConfig: any): void {
           }
         }
         if (argument !== 'on' && argument !== 'off') {
-          return { kind: 'error', text: 'usage: /cog1 on | off | status | state | inspect' }
+          return { kind: 'error', text: 'usage: /cog1 on | off | status | state | inspect | set … | reset' }
         }
         const on = requestFor(sessionId, argument === 'on')
         return {

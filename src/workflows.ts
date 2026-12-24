@@ -11,7 +11,7 @@
  * 3. add that name to `CogConfig['mode']` and to the validation in `config.ts`;
  * 4. select it in `cordis.patch.yml` with `mode: <name>`.
  *
- * Invariants a replacement must keep are listed in `docs/MAINTENANCE.md`.
+ * Invariants a replacement must keep are listed in `docs/02-运行与配置/MAINTENANCE.md`.
  */
 import type { CogConfig } from './config.ts'
 import type { Orchestrator } from './orchestrator.ts'

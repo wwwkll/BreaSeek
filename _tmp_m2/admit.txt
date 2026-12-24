@@ -1,0 +1,4 @@
+OLD 冯骥 {"turn": 1, "instructionChars": 1627, "instructionTokens": 971, "rulesChars": 1723, "chapter": "T1", "strategy": "ANALYZE", "index": 0, "planVersion": 1, "blueprint": "planner", "planVersionOfChapter": 1, "briefChars": 1627, "phase": "P1", "dependencies": [], "supplementFor": null, "presentation": "continue", "sectionTitle": null, "ts": 1796015754205, "kind": "cog/admit", "sessionId": "session-9841df5c-8598-4e91-a512-058846ab73fd"}
+
+NEW AI工作流 {"turn": 1, "instructionChars": 2105, "instructionTokens": 1249, "rulesChars": 2027, "chapter": "T1", "strategy": "EXPLORE", "index": 0, "planVersion": 2, "blueprint": "planner", "planVersionOfChapter": 1, "briefChars": 2105, "phase": "P1", "dependencies": [], "supplementFor": null, "presentation": "continue", "sectionTitle": null, "ts": 1796204229153, "kind": "cog/admit", "sessionId": "session-2a689a0e-36c5-410a-a65b-6eb9e53863ee"}
+

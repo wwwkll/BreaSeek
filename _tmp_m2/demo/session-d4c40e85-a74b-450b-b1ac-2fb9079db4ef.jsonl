@@ -1,0 +1,5 @@
+{"variant":"none","agentBound":true,"ts":1795795675999,"kind":"cog/section","sessionId":"session-d4c40e85-a74b-450b-b1ac-2fb9079db4ef"}
+{"turn":1,"step":1,"provider":"opencode-go","model":"deepseek-v4.1-flash","reasoningEffort":"off","ts":1795795676113,"kind":"step/model","sessionId":"session-d4c40e85-a74b-450b-b1ac-2fb9079db4ef"}
+{"turn":1,"step":1,"activeChapter":null,"sectionPresent":true,"sectionChars":0,"sectionHash":"811c9dc5","sectionChapter":null,"sectionHasObjective":false,"sectionHasCompletion":false,"sectionAgeMs":113,"sectionMissing":false,"ts":1795795676114,"kind":"cog/inject-check","sessionId":"session-d4c40e85-a74b-450b-b1ac-2fb9079db4ef"}
+{"attempt":"session-d4c40e85-a74b-450b-b1ac-2fb9079db4ef:1","inputTokens":13081,"outputTokens":987,"cacheReadTokens":null,"ts":1795795692523,"kind":"m1/usage","sessionId":"session-d4c40e85-a74b-450b-b1ac-2fb9079db4ef"}
+{"turn":1,"ts":1795795692524,"kind":"turn/stopping","sessionId":"session-d4c40e85-a74b-450b-b1ac-2fb9079db4ef"}

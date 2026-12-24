@@ -1,0 +1,66 @@
+==================== 10432d83-d161-4b2d-97a4-908224ce1952 planner events: 2
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795753751618, "kind": "cog/planner", "sessionId": "10432d83-d161-4b2d-97a4-908224ce1952", "trigger": "initial", "latencyMs": 10502, "finish": "stop", "inputTokens": 575, "outputTokens": 1958, "cacheReadTokens": 768, "planVersion": 0, "planningRound": 1}
+admit sample: {"ts": 1795753751619, "kind": "cog/admit", "sessionId": "10432d83-d161-4b2d-97a4-908224ce1952", "turn": 1, "chapter": "C1", "strategy": "ANALYZE", "index": 0, "planVersion": 1}
+admit strategies: Counter({'ANALYZE': 1})
+turn-start: {'goalChars': 702}
+==================== 55fe0052-5209-4e5f-847f-de6718d7fb02 planner events: 2
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795754536462, "kind": "cog/planner", "sessionId": "55fe0052-5209-4e5f-847f-de6718d7fb02", "trigger": "initial", "latencyMs": 7074, "finish": "stop", "inputTokens": 586, "outputTokens": 1376, "cacheReadTokens": 768, "planVersion": 0, "planningRound": 1}
+admit sample: {"ts": 1795754536464, "kind": "cog/admit", "sessionId": "55fe0052-5209-4e5f-847f-de6718d7fb02", "turn": 1, "chapter": "C1", "strategy": "EXPLORE", "index": 0, "planVersion": 1}
+admit strategies: Counter({'EXPLORE': 1})
+turn-start: {'goalChars': 780}
+==================== 70fa278f-7c90-4a5a-bcf6-e8c51f7d700a planner events: 4
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795763902334, "kind": "cog/planner", "sessionId": "70fa278f-7c90-4a5a-bcf6-e8c51f7d700a", "trigger": "initial", "latencyMs": 17609, "finish": "stop", "inputTokens": 2396, "outputTokens": 1767, "cacheReadTokens": 0, "planVersion": 0, "planningRound": 1}
+admit sample: {"ts": 1795764002540, "kind": "cog/admit", "sessionId": "70fa278f-7c90-4a5a-bcf6-e8c51f7d700a", "turn": 1, "chapter": "C1", "strategy": "EXPLORE", "index": 0, "planVersion": 1}
+admit strategies: Counter({'EXPLORE': 2})
+turn-start: {'activation': 'FULL', 'activationScore': 5, 'goalChars': 544}
+==================== a3c703ea-9ff9-4df7-a5d3-88430a97703e planner events: 2
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795753115567, "kind": "cog/planner", "sessionId": "a3c703ea-9ff9-4df7-a5d3-88430a97703e", "trigger": "chapter-boundary", "latencyMs": 8469, "finish": "max-tokens", "inputTokens": 238, "outputTokens": 1500, "cacheReadTokens": 1280, "planVersion": 1, "planningRound": 2}
+admit sample: {"ts": 1795753111098, "kind": "cog/admit", "sessionId": "a3c703ea-9ff9-4df7-a5d3-88430a97703e", "turn": 1, "chapter": "F1", "strategy": "CONVERGE", "index": 0, "planVersion": 1}
+admit strategies: Counter({'CONVERGE': 1})
+turn-start: {'goalChars': 854}
+==================== be523c34-1fce-40dc-8f2b-1e844db5680f planner events: 3
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795753096369, "kind": "cog/planner", "sessionId": "be523c34-1fce-40dc-8f2b-1e844db5680f", "trigger": "initial", "latencyMs": 9703, "finish": "max-tokens", "inputTokens": 621, "outputTokens": 1500, "cacheReadTokens": 768, "planVersion": 0, "planningRound": 1}
+admit sample: {"ts": 1795753108834, "kind": "cog/admit", "sessionId": "be523c34-1fce-40dc-8f2b-1e844db5680f", "turn": 1, "chapter": "F1", "strategy": "CONVERGE", "index": 0, "planVersion": 1}
+admit strategies: Counter({'CONVERGE': 1})
+turn-start: {'goalChars': 877}
+==================== be7c3779-ea0e-4c41-b953-74cfd8cb6615 planner events: 1
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795766263727, "kind": "cog/planner", "sessionId": "be7c3779-ea0e-4c41-b953-74cfd8cb6615", "trigger": "checkpoint", "latencyMs": 19224, "finish": "stop", "inputTokens": 3460, "outputTokens": 1498, "cacheReadTokens": 2816, "planVersion": 0, "planningRound": 5}
+admit sample: {"ts": 1795766263733, "kind": "cog/admit", "sessionId": "be7c3779-ea0e-4c41-b953-74cfd8cb6615", "turn": 1, "chapter": "C1", "strategy": "ANALYZE", "index": 0, "planVersion": 1, "blueprint": "derived"}
+admit strategies: Counter({'ANALYZE': 1})
+turn-start: {'activation': 'FULL', 'activationScore': 8, 'goalChars': 529}
+==================== session-16bbc6ba-282c-49ad-b028-4c97b11995f7 planner events: 23
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795777919795, "kind": "cog/planner", "sessionId": "session-16bbc6ba-282c-49ad-b028-4c97b11995f7", "trigger": "initial", "latencyMs": 15999, "finish": "stop", "inputTokens": 214, "outputTokens": 2520, "cacheReadTokens": 2048, "planVersion": 0, "planningRound": 1}
+admit sample: {"ts": 1795777927746, "kind": "cog/admit", "sessionId": "session-16bbc6ba-282c-49ad-b028-4c97b11995f7", "turn": 1, "chapter": "C1", "strategy": "EXPLORE", "index": 0, "planVersion": 1, "blueprint": "derived"}
+admit strategies: Counter({'EXPLORE': 10, 'ANALYZE': 2})
+turn-start: {'activation': 'FULL', 'activationScore': 1, 'goalChars': 7}
+==================== session-bd3a2b47-f734-45cf-91d6-85f0d864426d planner events: 7
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795756289592, "kind": "cog/planner", "sessionId": "session-bd3a2b47-f734-45cf-91d6-85f0d864426d", "trigger": "initial", "latencyMs": 10014, "finish": "stop", "inputTokens": 424, "outputTokens": 1604, "cacheReadTokens": 768, "planVersion": 0, "planningRound": 1}
+admit sample: {"ts": 1795756313212, "kind": "cog/admit", "sessionId": "session-bd3a2b47-f734-45cf-91d6-85f0d864426d", "turn": 1, "chapter": "C1", "strategy": "EXPLORE", "index": 0, "planVersion": 1}
+admit strategies: Counter({'EXPLORE': 2, 'ANALYZE': 2, 'VERIFY': 1})
+turn-start: {'goalChars': 9}
+==================== session-ea48bf79-f439-4ec7-ad10-625e3bf2c314 planner events: 61
+first planner keys: ['cacheReadTokens', 'finish', 'inputTokens', 'kind', 'latencyMs', 'outputTokens', 'planVersion', 'planningRound', 'sessionId', 'trigger', 'ts']
+{"ts": 1795753060818, "kind": "cog/planner", "sessionId": "session-ea48bf79-f439-4ec7-ad10-625e3bf2c314", "trigger": "initial", "latencyMs": 7629, "finish": "max-tokens", "inputTokens": 152, "outputTokens": 1500, "cacheReadTokens": 1024, "planVersion": 0, "planningRound": 1}
+admit sample: {"ts": 1795753335479, "kind": "cog/admit", "sessionId": "session-ea48bf79-f439-4ec7-ad10-625e3bf2c314", "turn": 3, "chapter": "C1", "strategy": "ANALYZE", "index": 0, "planVersion": 1}
+admit strategies: Counter({'EXPLORE': 11, 'ANALYZE': 10, 'VERIFY': 3, 'SUMMARIZE': 2, 'CONVERGE': 1, 'DEEPEN': 1, 'CHALLENGE': 1})
+turn-start: {'goalChars': 27}
+turn-start: {'goalChars': 27}
+turn-start: {'goalChars': 27}
+turn-start: {'goalChars': 5}
+turn-start: {'goalChars': 27}
+turn-start: {'goalChars': 27}
+turn-start: {'goalChars': 2}
+turn-start: {'goalChars': 120}
+turn-start: {'goalChars': 24}
+turn-start: {'goalChars': 58}
+turn-start: {'activation': 'DIRECT', 'activationScore': 1, 'goalChars': 27}
+turn-start: {'activation': 'DIRECT', 'activationScore': 1, 'goalChars': 2}
+turn-start: {'activation': 'DIRECT', 'activationScore': 1, 'goalChars': 27}

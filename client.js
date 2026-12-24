@@ -390,22 +390,16 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Floating debug panel (§4): thinking mode + pressure reference + slim
-     * turn status, floating upward from the Toggle.
+     * Floating settings panel (§4): thinking mode + pressure reference,
+     * floating upward from the Toggle.
      *
-     * COMMUNICATION STATUS (verified 2026-12-12, DSH 0.2.2-rc.5): DEGRADED.
-     * No per-session authorized bidirectional Host↔Client settings/state
-     * channel is available to this plugin: the only Client-callable Host path
-     * is `session.command()` (slash commands), which cannot read back
-     * settings or live diagnostics and lands every call in the visible
-     * transcript. This panel therefore NEVER calls `session.command()`
-     * (no new calls beyond the pre-existing switch on/off) and NEVER polls
-     * with slash commands. The settings area shows “尚未确认” with its
-     * Apply/Reset controls disabled; the status area shows only locally known
-     * state (switch + running) and '—' for everything Host-owned.
+     * The panel writes through `session.command()`: Apply sends one
+     * `/cog1 set …` line and Reset sends `/cog1 reset`. The Host keeps the
+     * authoritative values and applies them from the next turn; the command
+     * reply is not readable from the Client, so the panel never claims a
+     * value was saved and its displayed values are local until re-applied.
+     * Diagnostics stay folded and only report locally known state.
      */
-    const PANEL_COMMS_DEGRADED = true
-    const PANEL_UNCONFIRMED = '尚未确认'
     const BUDGET_MIN = 2000
     const BUDGET_MAX = 200000
     const SLIDER_MIN = 5000
@@ -426,6 +420,11 @@ window.__ModuleLoader__.load({
     function SettingsPanel(props) {
       const [mode, setMode] = React.useState('off')
       const [budgetText, setBudgetText] = React.useState('15000')
+      const [modeDirty, setModeDirty] = React.useState(false)
+      const [budgetDirty, setBudgetDirty] = React.useState(false)
+      const [busy, setBusy] = React.useState(false)
+      const [sent, setSent] = React.useState(false)
+      const [error, setError] = React.useState('')
       const budgetError = budgetErrorFor(budgetText)
       const sliderValue = (() => {
         const value = Number(String(budgetText).trim())
@@ -435,15 +434,70 @@ window.__ModuleLoader__.load({
         return value
       })()
       const row = { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px' }
-      const disabledNote = PANEL_UNCONFIRMED + '：无可用回传通道，控件已禁用（不做斜杠轮询）'
       const modes = [
         ['off', '关闭'],
         ['key', '关键决策'],
         ['full', '完整规划'],
       ]
+      const changed = modeDirty || budgetDirty
+      const applyDisabled = busy || !changed || budgetError !== ''
+      const buttonBase = {
+        font: 'inherit',
+        fontSize: '12px',
+        padding: '3px 10px',
+        borderRadius: '6px',
+      }
+
+      const pickMode = (value) => {
+        setMode(value)
+        setModeDirty(true)
+        setSent(false)
+        setError('')
+      }
+      const pickBudget = (value) => {
+        setBudgetText(value)
+        setBudgetDirty(true)
+        setSent(false)
+        setError('')
+      }
+      const apply = () => {
+        if (applyDisabled) return
+        const parts = []
+        if (modeDirty) parts.push('thinking ' + mode)
+        if (budgetDirty) parts.push('budget ' + String(Number(String(budgetText).trim())))
+        setBusy(true)
+        setError('')
+        Promise.resolve(props.runCommand(props.sessionId, '/cog1 set ' + parts.join(' ')))
+          .then(() => {
+            setModeDirty(false)
+            setBudgetDirty(false)
+            setSent(true)
+          })
+          .catch((failure) => {
+            setError(String((failure && failure.message) || failure || 'failed'))
+          })
+          .finally(() => setBusy(false))
+      }
+      const reset = () => {
+        setBusy(true)
+        setError('')
+        Promise.resolve(props.runCommand(props.sessionId, '/cog1 reset'))
+          .then(() => {
+            setMode('off')
+            setBudgetText('15000')
+            setModeDirty(false)
+            setBudgetDirty(false)
+            setSent(true)
+          })
+          .catch((failure) => {
+            setError(String((failure && failure.message) || failure || 'failed'))
+          })
+          .finally(() => setBusy(false))
+      }
+
       return h('div', {
         role: 'dialog',
-        'aria-label': 'BreaSeek 设置（降级：尚未确认）',
+        'aria-label': 'BreaSeek 设置',
         // The panel is a sibling of the main switch: nothing here may bubble
         // into the switch click, the composer, or the Esc-Esc stop sequence.
         onClick: (event) => { event.stopPropagation() },
@@ -454,8 +508,8 @@ window.__ModuleLoader__.load({
           bottom: 'calc(100% + 6px)',
           left: '0',
           zIndex: 1000,
-          minWidth: '264px',
-          maxWidth: '300px',
+          minWidth: '252px',
+          maxWidth: '280px',
           background: 'var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base, Canvas))',
           color: 'var(--dsw-alias-label-primary, inherit)',
           border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35))',
@@ -474,12 +528,11 @@ window.__ModuleLoader__.load({
           paddingTop: '8px',
           display: 'flex',
           flexDirection: 'column',
-          gap: '6px',
+          gap: '8px',
         },
       },
-      h('div', { style: { fontSize: '11px', opacity: 0.75 } }, '设置区（本地预览，下轮不生效）'),
       h('div', { style: row },
-        h('span', null, 'M2 思考'),
+        h('span', { style: { minWidth: '56px' } }, 'M2 思考'),
         ...modes.map(([value, label]) => h('label', {
           key: value,
           style: { display: 'inline-flex', alignItems: 'center', gap: '3px', cursor: 'pointer' },
@@ -489,10 +542,10 @@ window.__ModuleLoader__.load({
           name: 'cog1-thinking-' + String(props.sessionId || ''),
           value,
           checked: mode === value,
-          onChange: () => setMode(value),
+          onChange: () => pickMode(value),
         }), label))),
       h('div', { style: row },
-        h('span', null, '压力参考'),
+        h('span', { style: { minWidth: '56px' } }, '压力参考'),
         h('input', {
           type: 'range',
           min: SLIDER_MIN,
@@ -500,7 +553,7 @@ window.__ModuleLoader__.load({
           step: 500,
           value: sliderValue,
           'aria-label': '压力参考字数滑块（常用 5000–100000）',
-          onChange: (event) => setBudgetText(String(event.target.value)),
+          onChange: (event) => pickBudget(String(event.target.value)),
           style: { flex: 1, minWidth: 0 },
         }),
         h('input', {
@@ -508,7 +561,7 @@ window.__ModuleLoader__.load({
           inputMode: 'numeric',
           value: budgetText,
           'aria-label': '压力参考字数（2000–200000）',
-          onChange: (event) => setBudgetText(event.target.value),
+          onChange: (event) => pickBudget(event.target.value),
           style: { width: '64px', font: 'inherit', fontSize: '12px' },
         }),
         h('span', null, '字')),
@@ -516,45 +569,63 @@ window.__ModuleLoader__.load({
         role: 'alert',
         style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary, #d9534f)' },
       }, budgetError),
-      h('div', { style: { fontSize: '11px', opacity: 0.75 } },
-        '滑块覆盖常用 ' + SLIDER_MIN + '–' + SLIDER_MAX + '，数字框覆盖完整范围；越界提示且不静默改值'),
-      h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary, #d9534f)' } }, disabledNote),
-      h('div', { style: { display: 'flex', gap: '6px' } },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
         h('button', {
           type: 'button',
-          disabled: true,
-          title: disabledNote,
-          style: { font: 'inherit', fontSize: '12px', opacity: 0.5, cursor: 'not-allowed' },
+          disabled: applyDisabled,
+          onClick: apply,
+          style: {
+            ...buttonBase,
+            border: '1px solid var(--dsw-alias-brand-primary, #4b7bec)',
+            background: 'var(--dsw-alias-brand-primary, #4b7bec)',
+            color: '#fff',
+            opacity: applyDisabled ? 0.5 : 1,
+            cursor: applyDisabled ? 'not-allowed' : 'pointer',
+          },
+        }, '应用'),
+        h('button', {
+          type: 'button',
+          disabled: busy,
+          onClick: reset,
+          style: {
+            ...buttonBase,
+            border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35))',
+            background: 'transparent',
+            color: 'inherit',
+            opacity: busy ? 0.5 : 1,
+            cursor: busy ? 'not-allowed' : 'pointer',
+          },
         }, '恢复默认'),
-        h('button', {
-          type: 'button',
-          disabled: true,
-          title: disabledNote,
-          style: { font: 'inherit', fontSize: '12px', opacity: 0.5, cursor: 'not-allowed' },
-        }, '应用'))),
+        error !== '' && h('span', {
+          style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary, #d9534f)' },
+        }, error),
+        error === '' && sent && h('span', { style: { fontSize: '11px', opacity: 0.7 } }, '已发送，下一轮生效'))),
       h('div', {
         style: {
           borderTop: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.25))',
-          paddingTop: '8px',
+          paddingTop: '6px',
           display: 'flex',
           flexDirection: 'column',
-          gap: '4px',
-          fontSize: '12px',
+          gap: '2px',
+          fontSize: '11px',
         },
       },
-      h('div', { style: { fontSize: '11px', opacity: 0.75 } }, '本轮状态（仅本地已知）'),
       h('div', null, '开关 ', props.switchOn ? '开' : '关', ' · 运行 ', props.running ? '中' : '否'),
-      h('div', null, '思考档位 —（', PANEL_UNCONFIRMED, '）'),
-      h('div', null, '压力 — · 正文 — · 调用 —'),
-      h('div', { style: { fontSize: '11px', opacity: 0.75 } },
-        '本地刷新于 ', props.refreshedAt, '；双窗口冲突先刷新本地，Host 确认前不假报成功')))
+      h('details', null,
+        h('summary', { style: { cursor: 'pointer', opacity: 0.75 } }, '诊断信息'),
+        h('div', {
+          style: { paddingTop: '4px', opacity: 0.75, display: 'flex', flexDirection: 'column', gap: '2px' },
+        },
+        h('div', null, '本地刷新于 ', props.refreshedAt),
+        h('div', null, '滑块常用 ' + SLIDER_MIN + '–' + SLIDER_MAX + '，数字框 ' + BUDGET_MIN + '–' + BUDGET_MAX),
+        h('div', null, '面板不回读宿主值，以 /cog1 state 为准')))))
     }
 
     /**
      * The switch row: the user-owned Toggle plus a gear that pins the
-     * degraded settings panel. Hover or keyboard focus previews, moving into
-     * the panel keeps it open, the gear pins, Esc or outside click closes.
-     * The panel adds no `session.command()` call and no polling.
+     * settings panel. Hover or keyboard focus previews, moving into the panel
+     * keeps it open, the gear pins, Esc or outside click closes. The panel
+     * writes through the same command runner as the switch and never polls.
      */
     function ToggleWithPanel(props) {
       const sessionId = props.sessionId
@@ -622,9 +693,9 @@ window.__ModuleLoader__.load({
       h(Toggle, { ...props, runCommand: props.runCommand }),
       h('button', {
         type: 'button',
-        'aria-label': 'BreaSeek 设置（降级预览，尚未确认）',
+        'aria-label': 'BreaSeek 设置',
         'aria-expanded': open ? 'true' : 'false',
-        title: '设置预览（' + PANEL_UNCONFIRMED + '，不可回传）',
+        title: 'BreaSeek 设置',
         onClick: (event) => {
           event.stopPropagation()
           refreshLocal()
@@ -652,6 +723,7 @@ window.__ModuleLoader__.load({
         switchOn,
         running,
         refreshedAt: refreshedAt === '' ? '—' : refreshedAt,
+        runCommand: props.runCommand,
       }))
     }
 
@@ -795,12 +867,12 @@ window.__ModuleLoader__.load({
         }
 
         resolveSessions()
-        // NOTE: the panel inside ToggleWithPanel adds no session.command()
-        // call and no slash polling (degraded: read-back unconfirmed).
+        // The panel writes through the same command runner as the switch and
+        // never polls: writes land in the transcript, read-back stays unavailable.
         const runCommand = (sessionId, line) => makeRunner(resolveSessions())(sessionId, line)
         const ToggleWithRunner = (slotProps) => h(ToggleWithPanel, { ...slotProps, runCommand })
         report.settingsPanel = true
-        report.panelComms = 'degraded: settings read-back unconfirmed, write-back disabled, no slash polling'
+        report.panelComms = 'command-write: settings write through /cog1 set|reset, read-back unconfirmed, no slash polling'
 
         let dispose = null
         let disposeToolView = null

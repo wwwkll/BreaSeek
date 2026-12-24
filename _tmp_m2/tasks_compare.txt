@@ -1,0 +1,98 @@
+
+===== OLD 11-30 13:21 冯骥评价(FULL) =====
+-- call m2-1-1 [initial] strategic_plan:
+   constraints: 
+   phase P1 [EXTRACT] 还原论点与论证结构
+   phase P2 [EXTRACT] 评估与对照
+   phase P3 [CONVERGE] 形成总体评价
+-- call m2-1-1 task T1 [ANALYZE/EXTRACT] status=COMMITTED
+   obj: 还原冯骥文章的核心问题、主要主张与论证链条，并把其中的经验观察、价值主张与未验证推断分层标注。
+-- call m2-1-1 task T2 [CHALLENGE/EXTRACT] status=COMMITTED
+   obj: 评估关键主张的证据强度与逻辑，引入相关独立视角与反例，指出文章可能的盲点与适用条件。
+-- call m2-1-2 task T2 [CHALLENGE/EXTRACT] status=COMMITTED
+   obj: 针对最关键的三条主张——稀缺性上移、“提问决定产出上限”、“提问可训练并可制度化”——逐条检验证据与逻辑，引入反例与替代解释（执行量激增、验证与分发成本、组织授权与激励约束），并明确各主张成立所需的条件。
+-- call m2-1-3 [lookahead] KEEP_PLAN: 
+-- call m2-1-4 [lookahead] KEEP_PLAN: 
+-- call m2-1-5 [chapter-boundary] FINAL: T1、T2 已完成并覆盖 P1、P2 全部四个成果：论点还原与主张分层、三条主张逐条评估（证据、反例、成立条件、降级判断）、三个替代解释。最终章节已给出统一且有条件的立场——方向对、机制与程度被讲窄，
+-- call m2-1-6 task T3 [FINALIZE/CONVERGE] status=COMMITTED
+   obj: 整合前两层结论，形成有立场、有条件的总体评价，并列出值得追问的开放问题，完成全文收束。
+-- call m2-1-7 [lookahead] KEEP_PLAN: 
+-- call m2-1-8 [chapter-boundary] KEEP_PLAN: 
+-- call m2-1-9 [chapter-boundary] FINAL: 三阶段目标均已覆盖：论点结构与主张分层、逐条证据与反例评估、以及带立场与成立条件的总体评价和具体开放问题。最终部分给出明确三层立场（推荐读/有条件采用/拒绝照搬），以“瓶颈是否真在认知层”为总条件，并
+-- call m2-1-10 [chapter-boundary] FINAL: 前两层已完成论点还原与证据/反例评估，T3 收束为有明确立场、成立条件与三个可追问开放问题的总体评价，未重复前文细节；交付要求已满足，无需新增工作。
+-- call m2-1-11 [chapter-boundary] FINAL: 已交付的四个部分完成了计划P1–P3的全部六个成果：文章核心论点与论证链还原、三类主张分层、逐条证据与反例评估、替代解释、总体评价与成立条件、开放问题。最终节给出可采纳的弱化结论及其边界，并标注了转述
+
+===== OLD 11-30 19:58 创业项目 =====
+-- call m2-3-1 [initial] strategic_plan:
+   constraints: 核心问题：普通人当下可选的方向及其真实门槛与收益——这需要深度，要有分类、具体项目、数字与判断。次要（一段带过即可，不单独成节）：具体平台操作教程、注册流程、单个项目的详细SOP。避免变成“100个项目清单”；宁少而实。收入数字必须标注是宣传口径、估算还是可核实数据。
+   phase P1 [DIVERGE] 方向盘点与分类
+   phase P2 [EXTRACT] 门槛与收益的实证核查
+   phase P3 [CONVERGE] 匹配与选择
+-- call m2-3-1 task T1 [RESEARCH/DIVERGE] status=COMMITTED
+   obj: 建立创业/外快项目的分类框架（如：技能变现型副业、内容/流量型、本地服务型、轻资产买卖型、平台任务型），每类给出2-3个当前真实存在、普通人可进入的具体项目，并说明该类靠什么赚钱、谁付钱。
+   exclusions: ['具体收入数字与成本核算（T2）', '人群匹配与避坑（T3）', '平台操作教程']
+-- call m2-3-1 task T2 [RESEARCH/EXTRACT] status=COMMITTED
+   obj: 核查T1所列各方向的真实门槛与收益：启动成本、上手周期、收入预期区间、失败/退出成本，区分宣传口径与实际，标注数据性质（可核实/估算/宣传）。
+   exclusions: ['选择方法与人群匹配（T3）']
+-- call m2-3-2 task T2 [RESEARCH/EXTRACT] status=COMMITTED
+   obj: 核查T1所列各方向的真实门槛与收益：启动成本、上手周期、收入预期区间、失败/退出成本，区分宣传口径与实际，标注数据性质（可核实/估算/宣传）。
+   exclusions: ['选择方法与人群匹配（T3）']
+-- call m2-3-3 [lookahead] KEEP_PLAN: 
+-- call m2-3-4 [lookahead] KEEP_PLAN: 
+-- call m2-3-5 [dependency] KEEP_PLAN: 
+-- call m2-3-6 [lookahead] KEEP_PLAN: 
+-- call m2-3-7 task T3 [CONVERGE/CONVERGE] status=pending
+   obj: 给出普通人按自身条件选择方向的判断方法，并明确不适合的人群与场景
+   exclusions: ['不重复T2的参数表与案例细节，仅引用结论', '不新增外部数据检索']
+-- call m2-3-8 task T3 [CONVERGE/CONVERGE] status=pending
+   obj: 给出普通人按自身条件选择方向的判断方法，并明确不适合的人群与场景
+   exclusions: ['不重复T2的参数表与案例细节，仅引用结论', '不新增外部数据检索']
+-- call m2-3-9 [chapter-boundary] KEEP_PLAN: 
+-- call m2-3-10 [lookahead] KEEP_PLAN: 
+-- call m2-3-11 [chapter-boundary] FINAL: 分类框架、关键参数与现实辨析、按条件选方向的对照表与避坑清单均已完成，P3:O3.1与O3.2在正文中已闭合，用户得到一个统一可操作的结论。
+
+===== NEW 12-02 17:55 AI工作流观点 =====
+-- call m2-1-1 [initial] strategic_plan:
+   constraints: 核心是“工作流”这个判断本身是否抓住了本质——这一条要展开机制与反例。次要：具体行业案例、某家公司、技术栈选型都只用一两句带过，不单独成节。不写产品评测，不写市场数据罗列。
+   phase P1 [DIVERGE] 拆解直觉并给出直接回答
+   phase P2 [EXTRACT] 检验边界与反例
+   phase P3 [CONVERGE] 收敛结论
+-- call m2-1-1 task T1 [EXPLORE/DIVERGE] status=COMMITTED
+   obj: 把用户的直觉转成可检验命题，给出直接回答与核心区分框架。
+   exclusions: 不展开具体行业案例、不做公司对比、不讨论技术选型；反例与失效条件的系统梳理留给后续任务。
+-- call m2-1-1 task T2 [CHALLENGE/EXTRACT] status=COMMITTED
+   obj: 用反例与失效条件检验框架，说明“只是工作流”何时成立、何时是误判。
+   exclusions: 不复述T1框架；具体公司案例最多一句带过；最终结论整合留给T3。
+-- call m2-1-2 task T2 [CHALLENGE/EXTRACT] status=COMMITTED
+   obj: 用反例与失效条件检验框架，说明“只是工作流”何时成立、何时是误判。
+   exclusions: 不复述T1框架；具体公司案例最多一句带过；最终结论整合留给T3。
+-- call m2-1-3 [lookahead] KEEP_PLAN: 
+-- call m2-1-4 [lookahead] KEEP_PLAN: 
+-- call m2-1-5 [chapter-boundary] KEEP_PLAN: 
+-- call m2-1-6 [lookahead] KEEP_PLAN: 
+-- call m2-1-7 [chapter-boundary] FINAL: 交付已覆盖核心问题：先给出“形态/价值来源分离”的直接判断与检验法，再用三条假设攻击框架，给出成立/失效两侧各四条可操作判据，并落到护城河、可复制性分层与三条定价逻辑，最后指出早期路线互斥这一未决点。
+-- call m2-1-8 [chapter-boundary] FINAL: T2@2 已交付两侧各四条可自查判据，并落到护城河（切换成本+累积速度）、可复制性分层与三条定价逻辑，同时点出“做重/做轻”路径锁定这一未决点；P1 的形态/价值来源分离框架与 P2 的条件检验、商业
+-- call m2-2-1 [initial] strategic_plan:
+   constraints: 核心：用真实案例检验并修正“本质上就是工作流”的判断，案例是主体，需具体到产品名与机制。次要：纯概念辨析只需简短带过，不单独成节。回应需先承认此前偏颇，再以案例说话。
+   phase P1 [DIVERGE] 案例采集
+   phase P2 [EXTRACT] 案例剖析与框架提炼
+   phase P3 [CONVERGE] 平衡结论
+-- call m2-2-1 task T1 [RESEARCH/DIVERGE] status=COMMITTED
+   obj: 选取并描述3-5个分属不同细分领域的真实AI产品案例，重点覆盖两类：一类表面像工作流、实际价值超出工作流编排；另一类确实高度依赖工作流。每个案例需给出产品名、所属领域、核心能力机制。
+   exclusions: 不在本任务做区分框架或最终结论，留给后续。
+-- call m2-2-1 task T2 [ANALYZE/EXTRACT] status=COMMITTED
+   obj: 基于已采集案例，逐案剖析其价值真正来源，提炼多维区分框架（编排/领域知识/数据闭环/责任/界面），并说明每个维度对应哪些案例证据。
+   exclusions: 最终平衡结论与对用户质疑的正面回应留给下一任务。
+-- call m2-2-2 [chapter-boundary] KEEP_PLAN: 上一轮复杂度升级被拒；维持既有L1/L3队列，T1、T2已COMMITTED且证据需求成立，不追加新工作。
+-- call m2-2-3 [lookahead] KEEP_PLAN: 
+-- call m2-2-4 task T2 [ANALYZE/EXTRACT] status=TENTATIVE
+   obj: 把四家案例的价值来源拆开，提炼可检验的区分维度，并说明每个维度能否被竞争者复制。
+   exclusions: 不重复 T1 的产品介绍；不展开行业整体市场规模；修正结论与适用边界留给 T3。
+-- call m2-2-4 task T3 [CONVERGE/CONVERGE] status=TENTATIVE
+   obj: 用案例回应用户“太偏颇”的批评：说明“本质上是工作流”这一判断在哪些条件下成立、在哪些条件下是误判。
+   exclusions: 不新增案例；不重复维度定义。
+-- call m2-2-5 [lookahead] KEEP_PLAN: 
+-- call m2-2-6 [lookahead] KEEP_PLAN: 
+-- call m2-2-7 [chapter-boundary] KEEP_PLAN: 
+-- call m2-2-8 [chapter-boundary] FINAL: 三段已完成：跨领域案例卡片、六维区分矩阵与逐维案例证据、以及带适用边界和开放问题的修正结论。P3目标已在页面上达成——明确承认此前结论的偏颇（把交付形态当价值来源），给出三档成立/失效条件、框架自身的
+-- call m2-2-9 [chapter-boundary] FINAL: 页面已交付四案例卡片、六维矩阵与带证据标注的区分框架，并在结论段修正了先前偏颇：区分了形态与价值来源，给出三档成立/失效条件与边界清单，并明确责任维度仅为间接证据、关键数字为公司自述的开放性。P3:O

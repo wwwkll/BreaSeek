@@ -11,7 +11,6 @@ tools/setup-charts.ps1
 scripts/analyze-trace.mjs
 scripts/patch-orchestrator.mjs
 scripts/print-trace.mjs
-AGENTS.md
 
 # Runtime evidence: per-session JSONL traces contain real conversation
 # excerpts, so they stay local.

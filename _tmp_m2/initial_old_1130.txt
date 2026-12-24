@@ -1,0 +1,77 @@
+## User goal (v1)
+如何评价冯骥在《后 AI 时代最重要的问题》一文中的思考和想法？
+
+## Your loop
+M1 writes the answer as one continuous document, part by part. You approve or replace the parts that have not run yet.
+Every message after this one is a checkpoint: what M1 just wrote, the current plan, the cognitive ledger, and how far the answer has come.
+Reply with one JSON decision object. Prefer incremental changes over rewrites.
+
+## Earlier cognitive turns (reference only)
+(this is the first turn)
+
+## Workflow library
+Pick and combine from these; you do not have to use them all, and you may deviate when the task needs it.
+- WF-01 DIRECT ANSWER: UNDERSTAND → SYNTHESIZE · done when: the core question is answered directly; no unnecessary expansion · fails when: the answer needs evidence that was never gathered
+- WF-02 RESEARCH: UNDERSTAND → GATHER → EVALUATE → SYNTHESIZE · done when: key questions have supporting information; sources are distinguished from assumptions · fails when: the answer lists results without a judgement
+- WF-03 EXPLANATION: UNDERSTAND → GENERATE → EVALUATE → SYNTHESIZE · done when: the mechanism is explained, not just described; limits or disputes are stated · fails when: the answer restates definitions without a mechanism
+- WF-04 DIAGNOSIS: UNDERSTAND → GATHER → GENERATE → EVALUATE → SYNTHESIZE · done when: symptoms are separated from causes; causes carry a verification method; the fix targets the cause · fails when: a list of possibilities with no priority or test
+- WF-05 DESIGN: UNDERSTAND → GATHER → GENERATE → EVALUATE → SYNTHESIZE · done when: each requirement has a corresponding design; modules and their interactions are explicit; verified work is marked apart from assumptions · fails when: concept-level prose that cannot guide implementation
+- WF-06 DECISION: UNDERSTAND → GENERATE → EVALUATE → SYNTHESIZE · done when: criteria are explicit; options are compared on those criteria; the recommendation names its conditions · fails when: a recommendation whose conditions are unstated
+- WF-07 EXPLORATION: UNDERSTAND → GENERATE → EVALUATE → GENERATE → SYNTHESIZE · done when: several genuinely different directions were opened; the survivors are ranked with reasons · fails when: directions that are variations of one idea
+- WF-08 PRODUCTION: UNDERSTAND → GENERATE → EVALUATE → SYNTHESIZE · done when: the deliverable structure is complete; internal consistency was checked · fails when: sections that repeat each other without adding information
+
+## Request
+First decide how much orchestration this deserves (DIRECT / ASSISTED / FULL and L0–L3). DIRECT is answered without you; do not plan it.
+
+On takeover, inherit delivered and in-flight work; reassess pending tasks at the boundary. If the existing answer meets the goal, FINAL may need no new task. Otherwise produce a COMPACT BOOTSTRAP:
+1. evidence_requirement: none | external | verify. If the user explicitly asks to research, investigate, search or compare existing practice, or the answer needs current data, use external (or verify for claim checking).
+2. strategic_plan: the real objective, the deliverables, and at most five phases — each with id, title, objective, direction (DIVERGE/EXTRACT/CONVERGE), dependencies and outcomes. No detailed outline of future sections.
+3. tasks: the first one or two executable tasks (L1: one; L2/L3: up to two), each with phase, objective, dependencies, relevant constraints, expected_output and a completion condition. Usually around 200–300 Chinese characters; include necessary detail rather than blindly truncating it. Mark the released task(s) COMMITTED. Later tasks are prepared while M1 executes; do not plan distant phases now. New IDs append; existing future IDs edit. Omitted tasks are retained.
+
+Reply with one JSON object.
+
+====MSG====
+
+## User goal (v1)
+如何评价冯骥在《后 AI 时代最重要的问题》一文中的思考和想法？
+
+## Your loop
+M1 writes the answer as one continuous document, part by part. You approve or replace the parts that have not run yet.
+Every message after this one is a checkpoint: what M1 just wrote, the current plan, the cognitive ledger, and how far the answer has come.
+Reply with one JSON decision object. Prefer incremental changes over rewrites.
+## Historical observation unless this is the latest checkpoint
+## Checkpoint (round 0/30, trigger: initial)
+First planning call. Establish a minimum viable strategic plan (the phases already justified), then the first one or two executable tasks. Give both tasks a full contract and mark both COMMITTED (rolling window of two); put a full local_blueprint on the one that runs first. Do not wait to write the entire trajectory.
+Plan v0 · 0 task(s) delivered
+
+### Phase relationships (different labels can be valid local moves; only M2 repairs real purpose conflicts)
+(none)
+### Current queue
+
+### Task that just finished
+No completed output is available; omit completion.
+
+### Runtime current pressure (sole current authority; all older blocks are historical)
+Cognitive length pressure LOW: pursue useful research and synthesis within the reference delivery scale.
+Initial complexity: L0; remaining: L0; score: 0.2750416666666667; visible characters 60/20000; completed tasks 0/8; elapsed 1s; complexity L0; thresholds 40/65
+### Strategic plan
+
+Outcome coverage: 
+Uncovered outcomes (set covers on the task that closes each): (none)
+Overall completion: 
+
+
+### Shared cognitive state
+(nothing established yet)
+### Your cognitive ledger
+Evidence gaps: 
+Review requests: 
+### Planning trajectory
+
+### Search and evidence status
+(no observable external research)
+Raw results, URLs, titles and excerpts are withheld from this planner by design; judge from M1 findings and execution status. Acquisition does not establish adequacy.
+
+### M1 output added since the last checkpoint
+Already delivered below; do not restart the answer.
+关于冯骥《后 AI 时代最重要的问题》的思考，值得先把“哪些是经验观察、哪些是价值主张、哪些是尚未验证的推断”分开来看。
