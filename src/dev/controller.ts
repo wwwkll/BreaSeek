@@ -25,6 +25,9 @@ import { CodingStore } from './store.ts'
 import type { StageKind, StageRow, TaskRow, WaitReason } from './store.ts'
 import { acceptResult, checkReply, makeM1, makeM2 } from './prompts.ts'
 import { PROMPT_BLOCKS } from './prompt-text.ts'
+import {
+  exportKnowledgeMarkdown, knowledgeTopic, publishProjectKnowledge, publishStageKnowledge, querySharedKnowledge,
+} from './knowledge.ts'
 
 export interface WorkspaceInfo {
   kind: 'git' | 'dir'
@@ -47,6 +50,8 @@ export interface DevControllerOptions {
   clock?: () => number
   maxStartMs?: number
   maxReviewMs?: number
+  /** Set false in non-knowledge tests so archive M2 calls do not consume scripted replies. */
+  archiveKnowledge?: boolean
 }
 
 interface ToolAttempt {
@@ -148,6 +153,7 @@ export class DevController {
   private readonly active = new Map<any, DevTurn>()
   private readonly pendingResume = new Map<any, PendingResume>()
   private readonly continuing = new Set<string>()
+  private readonly pendingArchives = new Set<Promise<void>>()
   private readonly planner: DevPlanner
   private store: CodingStore | undefined
   private storeFailure: string | undefined
@@ -454,6 +460,141 @@ export class DevController {
     return facts
   }
 
+  /** Ready-to-use shared knowledge for this workspace (project + current workspace stage results). */
+  private sharedFor(workspace: WorkspaceInfo & { pid: string; wid: string }): any[] {
+    const store = this.store
+    if (store === undefined) return []
+    try {
+      return querySharedKnowledge(store, { pid: workspace.pid, wid: workspace.wid })
+    } catch (error) {
+      this.log('coding shared knowledge query skipped: %s', String((error as Error)?.message ?? error))
+      return []
+    }
+  }
+
+  /** M1 sees shared knowledge as read-only knowledge facts (with their short ids). */
+  private sharedFacts(shared: any[], wid: string): any[] {
+    return shared.slice(0, 8).map((item: any) => ({
+      id: String(item.id), wid, kind: 'knowledge',
+      note: `${item.topic}: ${item.body}`.slice(0, 240),
+      location: item.applicable, status: 'shared',
+    }))
+  }
+
+  /** Evidence ids from the accepted stage that actually bind a file version. */
+  private eligibleEvidence(tid: string, sid: string): string[] {
+    const store = this.store
+    if (store === undefined) return []
+    const ids: string[] = []
+    for (const obs of store.listObservations(tid, sid)) {
+      if (obs.outcome !== 'ok' || (obs.kind !== 'read' && obs.kind !== 'change' && obs.kind !== 'test')) continue
+      const files = store.observedFiles(tid, obs.wid, obs.eid)
+      if (files.length === 0) continue
+      // Only evidence whose observed version is still current can be published.
+      const current = files.every(file => {
+        const state = store.getFileState(obs.wid, file.relpath)
+        return state !== undefined && state.digest !== null && state.digest === file.digest
+      })
+      if (current) ids.push(obs.eid)
+    }
+    return ids
+  }
+
+  /** Queue background capture/curate/export for an accepted stage; never blocks the next stage. */
+  private queueArchive(turn: DevTurn, accepted: { sid: string; assignment: any; text: string; facts: any[] }): void {
+    if (this.options.archiveKnowledge === false) return
+    const promise = this.archiveAccepted(turn, accepted)
+      .catch(error => this.log('coding knowledge archive failed: %s', String((error as Error)?.message ?? error)))
+      .finally(() => this.pendingArchives.delete(promise))
+    this.pendingArchives.add(promise)
+  }
+
+  /** Wait for background knowledge work (used by tests and shutdown diagnostics). */
+  async flushArchives(): Promise<void> {
+    await Promise.allSettled([...this.pendingArchives])
+  }
+
+  private async archiveAccepted(turn: DevTurn, accepted: { sid: string; assignment: any; text: string; facts: any[] }): Promise<void> {
+    const store = this.store
+    if (store === undefined) return
+    const { pid, wid } = turn.workspace
+    const eligible = this.eligibleEvidence(turn.task.tid, accepted.sid)
+    if (eligible.length === 0) return
+    // Archive is allowed after acceptance even if a new stage/epoch has started,
+    // but never after the task was cancelled or left dev mode.
+    const live = store.getTask(turn.task.tid)
+    if (live === undefined || (live.state !== 'open' && live.state !== 'done')) return
+    const goal = String(accepted.assignment?.goal ?? turn.request ?? '')
+    const topic = knowledgeTopic(goal)
+    const facts = accepted.facts
+    const handoff = {
+      summary: accepted.text === '' ? 'M1 未留下公开交接文字。' : accepted.text,
+      checked: [], unverified: [], evidenceIds: eligible,
+    }
+    const capturePacket = makeM2({ op: 'capture', devMode: true }, {
+      topic, wid, handoff, facts,
+    })
+    if (capturePacket === null) return
+    const captureOutcome = await this.callM2(turn.agent, capturePacket, undefined)
+    const captureReply = captureOutcome?.ok === true ? parseReply(captureOutcome.text) : undefined
+    if (captureReply === undefined || !checkReply('capture', captureReply, { topic, evidenceIds: eligible, devMode: true })) {
+      this.log('coding capture skipped: %s', String(captureOutcome?.ok === true ? 'invalid capture reply' : captureOutcome?.reason ?? 'unknown'))
+      return
+    }
+    if (!Array.isArray(captureReply.items) || captureReply.items.length === 0) return
+    const items = captureReply.items.filter((item: any) =>
+      Array.isArray(item.evidenceIds) && item.evidenceIds.length > 0 && item.evidenceIds.every((id: string) => eligible.includes(id)))
+    if (items.length === 0) return
+    let stageResult: any
+    try {
+      stageResult = publishStageKnowledge(store, {
+        pid, wid, tid: turn.task.tid, sid: accepted.sid, topic, items, now: this.options.clock?.() ?? Date.now(),
+      })
+    } catch (error) {
+      this.log('coding stage knowledge publish skipped: %s', String((error as Error)?.message ?? error))
+      return
+    }
+    // Long-term project experience: curate only with the current stage facts and
+    // the prior project knowledge for the same topic.
+    let projectPublished = false
+    try {
+      const priorRows = store.db.prepare(
+        "SELECT topic, body, applicable, rev FROM knowledge_head WHERE pid=? AND local_key='' AND topic=? AND status='published' ORDER BY rev DESC LIMIT 1",
+      ).all(pid, topic) as any[]
+      const prior = priorRows.map(row => ({
+        id: `k:project:${row.topic}@${row.rev}`, topic: row.topic, body: row.body, applicable: row.applicable,
+        evidenceIds: (store.db.prepare("SELECT eid FROM evidence_ref WHERE pid=? AND local_key='' AND topic=? AND rev=?").all(pid, row.topic, row.rev) as any[]).map(row2 => String(row2.eid)),
+      }))
+      const shared = items.map((item: any, index: number) => ({
+        id: `k:stage:${topic}@${index}`, topic: item.topic, body: item.body, applicable: item.applicable, evidenceIds: item.evidenceIds,
+      }))
+      const curatePacket = makeM2({ op: 'curate', devMode: true }, { topic, wid, prior, shared, facts })
+      if (curatePacket !== null) {
+        const curateOutcome = await this.callM2(turn.agent, curatePacket, undefined)
+        const curateReply = curateOutcome?.ok === true ? parseReply(curateOutcome.text) : undefined
+        if (curateReply !== undefined && checkReply('curate', curateReply, { topic, evidenceIds: eligible, devMode: true }) && curateReply.decision === 'propose') {
+          try {
+            publishProjectKnowledge(store, {
+              pid, wid, tid: turn.task.tid, sid: accepted.sid, topic, item: curateReply.item, now: this.options.clock?.() ?? Date.now(),
+            })
+            projectPublished = true
+          } catch (error) {
+            this.log('coding project knowledge publish skipped: %s', String((error as Error)?.message ?? error))
+          }
+        }
+      }
+    } catch (error) {
+      this.log('coding knowledge curate skipped: %s', String((error as Error)?.message ?? error))
+    }
+    const outDir = store.path !== undefined && store.path !== ':memory:' ? join(dirname(store.path), 'knowledge') : undefined
+    if (outDir !== undefined) {
+      try { exportKnowledgeMarkdown(store, { pid, outDir, now: this.options.clock?.() ?? Date.now() }) } catch (error) {
+        this.log('coding knowledge export skipped: %s', String((error as Error)?.message ?? error))
+      }
+    }
+    this.log('coding knowledge archived: topic=%s stageItems=%d project=%s', topic, items.length, String(projectPublished))
+  }
+
   /**
    * Handle `/cog1 continue` from the command handler. Returns a clear rejection
    * reason when any condition fails; only a fully validated interrupted task is
@@ -536,6 +677,7 @@ export class DevController {
       const task2 = store.getTask(task.tid)!
       const goal = this.goalFor(task.tid, task2.turnKey)
       const facts = this.factsFromObservations(task.tid, stage.sid)
+      const shared = this.sharedFor(bound)
       const notice = makeM1({
         op: 'restore', devMode: true, init: false, final,
       }, {
@@ -545,7 +687,7 @@ export class DevController {
           inputSeq: task2.inputSeq, final, fallback: false, fallbackUsed: false, abort: new AbortController(),
           requestId: '', fallbackNotice: () => '',
         } as any, facts, []),
-        assignment, facts, gaps: [], pending: [],
+        assignment, facts: [...facts, ...this.sharedFacts(shared, bound.wid)], gaps: [], pending: [],
       })!.notice
       this.pendingResume.set(agent, {
         ownerKey, workspace: bound, task: task2, stage: nextStage!, assignment, request: goal, final, notice,
@@ -579,6 +721,7 @@ export class DevController {
     const text = typeof report.text === 'string' ? report.text : ''
     const goal = this.goalFor(task.tid, task.turnKey)
     const facts = this.factsFromObservations(task.tid, stage.sid)
+    const shared = this.sharedFor(workspace)
     store.transaction(() => {
       store.appendContinueInput(task.tid)
       store.updateTask(task.tid, { state: 'open', waitReason: null, resumeSid: null })
@@ -596,7 +739,7 @@ export class DevController {
       ledger: this.ledgerFor(turn, facts, []),
       facts,
       gaps: [],
-      shared: [],
+      shared,
       activeTopics: [],
       newInputs: [],
       assignment,
@@ -643,6 +786,7 @@ export class DevController {
         store.updateStage(task.tid, stage.sid, { state: 'accepted', report: { ...report, review: reply } })
         store.updateTask(task.tid, { state: 'done', waitReason: null, resumeSid: null })
       })
+      this.queueArchive(turn, { sid: stage.sid, assignment, text, facts })
       return { ok: true, text: '继续完成：复核确认任务已交付，任务结束。' }
     }
     if (reply.decision === 'needs_user') {
@@ -650,6 +794,7 @@ export class DevController {
         store.updateStage(task.tid, stage.sid, { state: 'accepted', report: { ...report, review: reply } })
         store.updateTask(task.tid, { state: 'open', waitReason: 'needs_user', resumeSid: null })
       })
+      this.queueArchive(turn, { sid: stage.sid, assignment, text, facts })
       return { ok: true, text: '继续完成：复核认为需要用户回应，请直接回复。' }
     }
     // next / revise: create the next stage and wake M1 with the assignment notice.
@@ -665,12 +810,13 @@ export class DevController {
         tid: task.tid, planRev, kind: nextAssignment.kind, brief: { assignment: nextAssignment, goal }, state: 'running',
       })
     })
+    this.queueArchive(turn, { sid: stage.sid, assignment, text, facts })
     const updated = store.getTask(task.tid)!
     const nextFinal = nextAssignment.remaining.length === 0
     const notice = makeM1({
       op: 'assign', devMode: true, first: false, changed: target === 'changed', final: nextFinal,
     }, {
-      assignment: nextAssignment, facts, gaps: [],
+      assignment: nextAssignment, facts: [...facts, ...this.sharedFacts(shared, workspace.wid)], gaps: [],
       ledger: this.ledgerFor({ ...turn, assignment: nextAssignment, epoch, planRev, final: nextFinal, task: updated } as any, facts, []),
     })!.notice
     this.pendingResume.set(agent, {
@@ -779,6 +925,7 @@ export class DevController {
       this.log('coding start fallback: interrupted task has unknown write/test outcome; keeping it parked')
       return turn
     }
+    const shared = this.sharedFor(bound)
     const event = { op: 'start', devMode: true, changed: pending.length > 0, first: !hadStage, init: false }
     const data = {
       request: goal,
@@ -786,7 +933,7 @@ export class DevController {
       ledger: this.ledgerFor(turn, [], pending),
       facts: [],
       gaps: [],
-      shared: [],
+      shared,
       activeTopics: [],
       newInputs: pending.map(input => ({ seq: input.seq, text: input.body })),
     }
@@ -836,7 +983,7 @@ export class DevController {
     turn.final = assignment.remaining.length === 0
     turn.notice = makeM1({
       op: 'assign', devMode: true, first: !hadStage, changed: target === 'changed', final: turn.final,
-    }, { assignment, facts: [], gaps: [], ledger: this.ledgerFor(turn, [], pending) })!.notice
+    }, { assignment, facts: this.sharedFacts(shared, bound.wid), gaps: [], ledger: this.ledgerFor(turn, [], pending) })!.notice
     turn.fallbackNotice = () => this.fallbackNotice(turn)
     return turn
   }
@@ -895,7 +1042,11 @@ export class DevController {
         reasoningEffort,
       })
       if (outcome?.ok !== true) return { ok: false, reason: String(outcome?.reason ?? 'M2 failed') }
-      return { ok: true, text: String(outcome.text ?? '') }
+      // Planner.plan returns { ok, reply: { text, latencyMs, usage, finish } };
+      // tests may inject the flatter { ok, text } shape.
+      const reply = (outcome as any).reply
+      const text = reply !== undefined && reply !== null ? String(reply.text ?? '') : String((outcome as any).text ?? '')
+      return { ok: true, text, usage: reply?.usage, latencyMs: reply?.latencyMs }
     } catch (error) {
       return { ok: false, reason: String((error as Error)?.message ?? error) }
     }
@@ -1103,6 +1254,7 @@ export class DevController {
     store.updateStage(task.tid, turn.stage.sid, { state: 'reported', report: { text, facts } })
     const pending = store.pendingUserInputs(task.tid)
     const ledger = this.ledgerFor(turn, facts, pending)
+    const shared = this.sharedFor(turn.workspace)
     const handoff = {
       summary: text === '' ? 'M1 未留下公开交接文字。' : text,
       checked: [],
@@ -1116,7 +1268,7 @@ export class DevController {
       ledger,
       facts,
       gaps: [],
-      shared: [],
+      shared,
       activeTopics: [],
       newInputs: pending.map(input => ({ seq: input.seq, text: input.body })),
       assignment: turn.assignment,
@@ -1174,6 +1326,7 @@ export class DevController {
         store.updateTask(task.tid, { state: 'done', waitReason: null, resumeSid: null })
         if (pending.length > 0) store.landUserInputs(task.tid, target === 'changed' ? current.epoch + 1 : current.epoch)
       })
+      this.queueArchive(turn, { sid: turn.stage!.sid, assignment: turn.assignment, text, facts })
       this.clearOwnerLock(turn.ownerKey)
       this.active.delete(agent)
       return
@@ -1184,6 +1337,7 @@ export class DevController {
         store.updateTask(task.tid, { state: 'open', waitReason: 'needs_user', resumeSid: null })
         if (pending.length > 0) store.landUserInputs(task.tid, current.epoch)
       })
+      this.queueArchive(turn, { sid: turn.stage!.sid, assignment: turn.assignment, text, facts })
       this.clearOwnerLock(turn.ownerKey)
       this.active.delete(agent)
       return
@@ -1192,6 +1346,8 @@ export class DevController {
       const next = reply.next
       const epoch = target === 'changed' ? current.epoch + 1 : current.epoch
       const planRev = current.planRev + 1
+      const acceptedSid = turn.stage!.sid
+      const acceptedAssignment = turn.assignment
       let nextStage: StageRow | undefined
       store.transaction(() => {
         store.updateStage(task.tid, turn.stage!.sid, { state: 'accepted', report: { text, review: reply } })
@@ -1204,6 +1360,7 @@ export class DevController {
         if (pending.length > 0) store.landUserInputs(task.tid, epoch)
         nextStage = store.createStage({ tid: task.tid, planRev, kind: next.kind as StageKind, brief: { assignment: next, goal: turn.request }, state: 'running' })
       })
+      this.queueArchive(turn, { sid: acceptedSid, assignment: acceptedAssignment, text, facts })
       const updated = store.getTask(task.tid)!
       turn.task = updated
       turn.epoch = epoch
@@ -1218,7 +1375,7 @@ export class DevController {
       turn.requestId = `m2-${globalThis.crypto.randomUUID()}`
       const notice = makeM1({
         op: 'assign', devMode: true, first: false, changed: target === 'changed', final: turn.final,
-      }, { assignment: next, facts, gaps: [], ledger: this.ledgerFor(turn, facts, pending) })!.notice
+      }, { assignment: next, facts: [...facts, ...this.sharedFacts(shared, turn.workspace.wid)], gaps: [], ledger: this.ledgerFor(turn, facts, pending) })!.notice
       const msg = internalControl(0, 1, notice, 'COG-1 coding next stage')
       try { agent.steer?.(msg) } catch (error) { this.log('coding steer failed: %s', String((error as Error)?.message ?? error)) }
     }

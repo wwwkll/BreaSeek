@@ -7,7 +7,7 @@
 - **BreaSeek** 是 DeepSeek Harness 插件：一次用户回合里，**M1**（当前会话模型）走 Harness 原生 Agent Loop 负责执行与表达；**M2**（插件通过 `ctx.llm.stream()` 独立调用）只做观察、规划与判断，不写正文。没有第三个模型、独立评估器或 M1↔M2 私有通道。
 - **程序掌握客观状态**：版本、权限、计时、调度、持久化都归 `src/`；模型只输出决策。M1 独占工具与原始结果，M2 拿到的是程序重建的精简上下文。
 - 主要入口：`src/plugin.ts`（注册插件、命令、工具）、`src/orchestrator.ts`（编排与状态机）、`src/workflows.ts`（工作流适配）、`src/planner.ts`（M2 调用）、`client.js`（设置面板与客户端视图）。`test/` 用假宿主驱动真实代码。
-- **研发模式 V1** 是另一条流程（M1/M2 协作写代码）。G0 设计、G1 三档模式/入口、G2 身份与证据、G3/G4 阶段循环/Continue/插话核心已落在 `src/dev/` 与 `plugin.ts`，但**只在假宿主/合成数据下验证，未在真实 DSH 插件进程验收；G5–G7 未完成**。相关文档在 `docs/06-研发模式V1/`，不要把它当成已验收功能去引用。
+- **研发模式 V1** 是另一条流程（M1/M2 协作写代码）。G0 设计、G1 三档模式/入口、G2 身份与证据、G3/G4 阶段循环/Continue/插话核心、G5 知识归档/跨会话复用/导出已落在 `src/dev/` 与 `plugin.ts`，但**只在假宿主/合成数据下验证，未在真实 DSH 插件进程或真实模型验收；G6–G7 未完成**。相关文档在 `docs/06-研发模式V1/`，不要把它当成已验收功能去引用。
 
 ## 先读什么
 
@@ -24,7 +24,7 @@
 
 - 现有测试（在仓库根执行，输出为准）：`node test/load.test.mjs`（模块加载）、`node test/offline.test.mjs`（纯函数、模板）、`node test/sim.test.mjs` 和 `node test/classify.test.mjs`（假宿主驱动真实 `Orchestrator`/`Workflow`）。
 - 研发模式设计检查（不启动 DSH、不调模型）：`node docs/06-研发模式V1/coding-mode-v1.check.mjs`（SQLite 设计，当前 16 项）与 `node docs/06-研发模式V1/coding-prompts-v1.check.mjs`（提示词/资料装配，当前 24 项）。
-- 研发模式实现测试（假宿主、临时目录或内存库，不启动 DSH、不调真实模型）：`node test/dev-store.test.mjs`（11 项）、`node test/dev-scope.test.mjs`（42 项）、`node test/dev-observations.test.mjs`（24 项）、`node test/dev-prompts.test.mjs`（5 项）、`node test/dev-controller.test.mjs`（10 项）。这些只验证控制流与协议，不证明真实宿主监听器、SQLite 插件进程或真实模型行为。
+- 研发模式实现测试（假宿主、临时目录或内存库，不启动 DSH、不调真实模型）：`node test/dev-store.test.mjs`（11 项）、`node test/dev-scope.test.mjs`（42 项）、`node test/dev-observations.test.mjs`（24 项）、`node test/dev-prompts.test.mjs`（5 项）、`node test/dev-controller.test.mjs`（12 项）、`node test/dev-knowledge.test.mjs`（16 项）。这些只验证控制流与协议，不证明真实宿主监听器、SQLite 插件进程或真实模型行为。
 - **确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断，也不证明真实提速。** 真实验收必须实测模型、宿主与界面。汇报时写清“验证了什么 / 没验证什么”；`CHANGELOG.md` 记录过 `offline`/`sim` 存在既有失败，按基线逐条对比，不要把它们写成全绿，也不要靠调低阈值、删用例制造通过。
 - 改动运行时代码后至少跑受影响测试并报告真实计数；只改文档或设计样例时，至少跑相关离线检查。
 
