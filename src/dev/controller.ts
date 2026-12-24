@@ -28,6 +28,10 @@ import { PROMPT_BLOCKS } from './prompt-text.ts'
 import {
   exportKnowledgeMarkdown, knowledgeTopic, publishProjectKnowledge, publishStageKnowledge, querySharedKnowledge,
 } from './knowledge.ts'
+import { AdviceGate, acceptAdvice, adviceData, scopeOutsideSignal, writeConflictSignal } from './advice.ts'
+import type { AdviceSignal } from './advice.ts'
+import { collectTaskMetrics, writeTaskMetrics } from './metrics.ts'
+import type { M2CallMetric, MetricsHints, TaskMetricsRecord } from './metrics.ts'
 
 export interface WorkspaceInfo {
   kind: 'git' | 'dir'
@@ -96,6 +100,11 @@ interface DevTurn {
   fallbackNotice: (turn: DevTurn) => string
   /** Keep the task as-is when M1 falls back because restart state is unknown. */
   preserveTask?: boolean
+  /** Evidence-gated advice state, lazily created per stage. */
+  adviceSignals?: AdviceSignal[]
+  adviceGate?: AdviceGate
+  /** Last observed read/change digest per relpath, for write-conflict signals. */
+  reads?: Map<string, { eid: string; digest: string }>
 }
 
 interface PendingResume {
@@ -154,6 +163,7 @@ export class DevController {
   private readonly pendingResume = new Map<any, PendingResume>()
   private readonly continuing = new Set<string>()
   private readonly pendingArchives = new Set<Promise<void>>()
+  private readonly metricsHints = new Map<string, MetricsHints>()
   private readonly planner: DevPlanner
   private store: CodingStore | undefined
   private storeFailure: string | undefined
@@ -359,18 +369,28 @@ export class DevController {
     if (current !== undefined && current.turn === payload.turn) {
       // Same turn, later step: a new real user message is an interjection. Record
       // it, invalidate old M2 results and append M1.INTERJECT before M1 continues.
+      let result: any = decision
       const human = humanText(decision.messages)
       if (human !== '') {
         try {
           const notice = await this.recordInterjection(agent, current, human)
           if (notice !== '') {
-            return { ...decision, messages: [...decision.messages, internalControl(0, 1, notice, 'COG-1 coding interjection')] } as any
+            result = { ...result, messages: [...result.messages, internalControl(0, 1, notice, 'COG-1 coding interjection')] }
           }
         } catch (error) {
           this.log('coding interjection failed: %s', String((error as Error)?.message ?? error))
         }
       }
-      return decision
+      // Evidence-gated supervision: only a concrete program signal reaches M2.
+      try {
+        const hint = await this.maybeAdvise(agent, current)
+        if (hint !== '') {
+          result = { ...result, messages: [...result.messages, internalControl(0, 1, hint, 'COG-1 coding hint')] }
+        }
+      } catch (error) {
+        this.log('coding advice skipped: %s', String((error as Error)?.message ?? error))
+      }
+      return result
     }
     // A different turn while an old dev turn is still tracked: cancel it first.
     if (current !== undefined) await this.cancelTurn(agent, 'superseded-by-new-turn')
@@ -460,6 +480,117 @@ export class DevController {
     return facts
   }
 
+  /** Controller-side timing/usage hints; persisted metrics are built from DB + these. */
+  private metricsFor(tid: string): MetricsHints {
+    let hints = this.metricsHints.get(tid)
+    if (hints === undefined) {
+      hints = { m2Calls: [], fallbacks: 0 }
+      this.metricsHints.set(tid, hints)
+    }
+    if (hints.m2Calls === undefined) hints.m2Calls = []
+    return hints
+  }
+
+  private recordM2(tid: string | undefined, op: string, outcome: any, startedAt: number): void {
+    if (tid === undefined) return
+    const hints = this.metricsFor(tid)
+    const call: M2CallMetric = {
+      op, ok: outcome?.ok === true, durationMs: Math.max(0, Date.now() - startedAt),
+      ...(outcome?.usage === undefined || outcome?.usage === null ? {} : { usage: outcome.usage }),
+      ...(outcome?.ok === true || outcome?.reason === undefined ? {} : { reason: String(outcome.reason) }),
+    }
+    hints.m2Calls!.push(call)
+  }
+
+  private noteFallback(tid: string): void {
+    const hints = this.metricsFor(tid)
+    hints.fallbacks = Number(hints.fallbacks ?? 0) + 1
+  }
+
+  /** Persist a metrics JSON record under the user-data directory (no project writes). */
+  private finalizeMetrics(tid: string, doneAt?: number): void {
+    const store = this.store
+    if (store === undefined) return
+    try {
+      const task = store.getTask(tid)
+      if (task === undefined) return
+      const hints = this.metricsFor(tid)
+      if (doneAt !== undefined) hints.doneAt = doneAt
+      const record = collectTaskMetrics(store, tid, hints)
+      const file = writeTaskMetrics(store, record)
+      if (file !== undefined) this.log('coding metrics written: %s', file)
+    } catch (error) {
+      this.log('coding metrics skipped: %s', String((error as Error)?.message ?? error))
+    }
+  }
+
+  /** Read-only metrics record for diagnostics/tests (does not write a file). */
+  metricsRecord(tid: string): TaskMetricsRecord | undefined {
+    const store = this.store
+    if (store === undefined || store.getTask(tid) === undefined) return undefined
+    return collectTaskMetrics(store, tid, this.metricsFor(tid))
+  }
+
+  /** Current-stage facts from completed tool captures (for pre-step advice before persistence). */
+  private liveFacts(turn: DevTurn): any[] {
+    const facts: any[] = []
+    for (const capture of turn.captures) {
+      if (capture.isError || capture.eid === undefined) continue
+      const kind = capture.kind ?? this.toolKind(capture)
+      if (kind === 'other') continue
+      facts.push({
+        id: capture.eid, wid: turn.workspace.wid, kind,
+        note: (capture.note ?? capture.name).slice(0, 240), location: capture.rel, status: 'ok',
+      })
+    }
+    return facts
+  }
+
+  /**
+   * Ask M2.ADVISE only when the program saw a concrete signal. Returns a
+   * ready-to-append M1.HINT notice, or '' (no call / silent / stale / malformed).
+   */
+  private async maybeAdvise(agent: any, turn: DevTurn): Promise<string> {
+    if (turn.fallback || turn.stage === undefined || turn.assignment === undefined) return ''
+    const store = this.store
+    if (store === undefined) return ''
+    const before = store.getTask(turn.task.tid)
+    if (before === undefined || before.state !== 'open' || before.inputSeq !== turn.inputSeq) return ''
+    const facts = this.liveFacts(turn)
+    const ids = facts.map(fact => String(fact.id))
+    const signals = (turn.adviceSignals ?? []).filter(signal =>
+      signal.evidenceIds.length > 0 && signal.evidenceIds.every(id => ids.includes(id)))
+    if (signals.length === 0) return ''
+    if (turn.adviceGate === undefined) turn.adviceGate = new AdviceGate()
+    const signal = signals.find(item => turn.adviceGate!.take(item))
+    if (signal === undefined) return ''
+    const shared = this.sharedFor(turn.workspace)
+    const packet = makeM2({ op: 'advise', devMode: true }, adviceData({
+      workspaceRoot: turn.workspace.root,
+      assignment: turn.assignment,
+      signal,
+      facts,
+      gaps: [],
+      shared,
+    }))
+    if (packet === null) return ''
+    const outcome = await this.callM2(agent, packet, undefined, turn.task.tid)
+    const reply = outcome?.ok === true ? parseReply(outcome.text) : undefined
+    const accepted = acceptAdvice(reply, ids)
+    if (accepted === null || 'decision' in accepted) return ''
+    // Stale checks after the await: a newer real user message, a different stage
+    // or a superseded turn invalidates the hint; nothing is delivered.
+    const live = store.getTask(turn.task.tid)
+    if (live === undefined || live.state !== 'open' || live.inputSeq !== turn.inputSeq) return ''
+    if (this.active.get(agent) !== turn || turn.stage === undefined) return ''
+    if (store.getStage(turn.task.tid, turn.stage.sid)?.state !== 'running') return ''
+    turn.adviceGate.delivered()
+    return makeM1({ op: 'hint', devMode: true }, {
+      hint: accepted.text,
+      facts: [...facts, ...this.sharedFacts(shared, turn.workspace.wid)],
+    })!.notice
+  }
+
   /** Ready-to-use shared knowledge for this workspace (project + current workspace stage results). */
   private sharedFor(workspace: WorkspaceInfo & { pid: string; wid: string }): any[] {
     const store = this.store
@@ -535,7 +666,7 @@ export class DevController {
       topic, wid, handoff, facts,
     })
     if (capturePacket === null) return
-    const captureOutcome = await this.callM2(turn.agent, capturePacket, undefined)
+    const captureOutcome = await this.callM2(turn.agent, capturePacket, undefined, turn.task.tid)
     const captureReply = captureOutcome?.ok === true ? parseReply(captureOutcome.text) : undefined
     if (captureReply === undefined || !checkReply('capture', captureReply, { topic, evidenceIds: eligible, devMode: true })) {
       this.log('coding capture skipped: %s', String(captureOutcome?.ok === true ? 'invalid capture reply' : captureOutcome?.reason ?? 'unknown'))
@@ -570,7 +701,7 @@ export class DevController {
       }))
       const curatePacket = makeM2({ op: 'curate', devMode: true }, { topic, wid, prior, shared, facts })
       if (curatePacket !== null) {
-        const curateOutcome = await this.callM2(turn.agent, curatePacket, undefined)
+        const curateOutcome = await this.callM2(turn.agent, curatePacket, undefined, turn.task.tid)
         const curateReply = curateOutcome?.ok === true ? parseReply(curateOutcome.text) : undefined
         if (curateReply !== undefined && checkReply('curate', curateReply, { topic, evidenceIds: eligible, devMode: true }) && curateReply.decision === 'propose') {
           try {
@@ -748,7 +879,7 @@ export class DevController {
         checked: [], unverified: [], evidenceIds: facts.map(fact => fact.id),
       },
     })
-    const outcome = packet === null ? { ok: false, reason: 'review deadline exhausted' } : await this.callM2(agent, packet, undefined)
+    const outcome = packet === null ? { ok: false, reason: 'review deadline exhausted' } : await this.callM2(agent, packet, undefined, current.tid)
     const reply = outcome?.ok === true ? parseReply(outcome.text) : undefined
     // A real user message arriving during the review takes priority: the stale
     // review result must not advance the task or overwrite that input.
@@ -787,6 +918,7 @@ export class DevController {
         store.updateTask(task.tid, { state: 'done', waitReason: null, resumeSid: null })
       })
       this.queueArchive(turn, { sid: stage.sid, assignment, text, facts })
+      this.finalizeMetrics(task.tid, this.options.clock?.() ?? Date.now())
       return { ok: true, text: '继续完成：复核确认任务已交付，任务结束。' }
     }
     if (reply.decision === 'needs_user') {
@@ -894,6 +1026,8 @@ export class DevController {
         }
       }
     }
+    const metricsHints = this.metricsFor(task.tid)
+    if (metricsHints.openedAt === undefined) metricsHints.openedAt = now
     const turn: DevTurn = {
       turn: payload.turn,
       sessionId,
@@ -938,7 +1072,7 @@ export class DevController {
       newInputs: pending.map(input => ({ seq: input.seq, text: input.body })),
     }
     const packet = makeM2(event, data)
-    const outcome = packet === null ? { ok: false, reason: 'planning deadline exhausted' } : await this.callM2(agent, packet, payload.signal)
+    const outcome = packet === null ? { ok: false, reason: 'planning deadline exhausted' } : await this.callM2(agent, packet, payload.signal, task.tid)
     let reply: any
     if (outcome?.ok === true) reply = parseReply(outcome.text)
     if (outcome?.ok !== true || reply === undefined || !checkReply('start', reply, {
@@ -947,6 +1081,7 @@ export class DevController {
       turn.fallback = true
       turn.fallbackUsed = true
       turn.fallbackNotice = () => this.fallbackNotice(turn)
+      this.noteFallback(task.tid)
       this.log('coding start fallback: %s', String(outcome?.ok === true ? 'invalid start reply' : outcome?.reason ?? 'unknown'))
       return turn
     }
@@ -956,6 +1091,7 @@ export class DevController {
       // is stale and must not create a stage, bump planRev or steer M1.
       turn.fallback = true
       turn.fallbackUsed = true
+      this.noteFallback(task.tid)
       this.log('coding start fallback: stale start reply after new user input')
       return turn
     }
@@ -1017,12 +1153,15 @@ export class DevController {
     }
   }
 
-  private async callM2(agent: any, packet: any, signal: AbortSignal | undefined): Promise<any> {
+  private async callM2(agent: any, packet: any, signal: AbortSignal | undefined, tid?: string): Promise<any> {
+    const startedAt = Date.now()
     const selected = agent?.model?.current?.() ?? {}
     const provider = this.config.m2Provider !== '' ? this.config.m2Provider : selected?.provider
     const model = this.config.m2Model !== '' ? this.config.m2Model : selected?.model
     if (typeof provider !== 'string' || provider === '' || typeof model !== 'string' || model === '') {
-      return { ok: false, reason: 'no M2 model route available' }
+      const unavailable = { ok: false, reason: 'no M2 model route available' }
+      this.recordM2(tid, String(packet.op ?? 'unknown'), unavailable, startedAt)
+      return unavailable
     }
     // Coding-mode request-level effort: planning asks for light thinking, archive
     // and advice are explicitly off. Capability is not probed here; a provider
@@ -1041,14 +1180,22 @@ export class DevController {
         purpose: 'plan',
         reasoningEffort,
       })
-      if (outcome?.ok !== true) return { ok: false, reason: String(outcome?.reason ?? 'M2 failed') }
+      if (outcome?.ok !== true) {
+        const failed = { ok: false, reason: String(outcome?.reason ?? 'M2 failed') }
+        this.recordM2(tid, String(packet.op ?? 'unknown'), failed, startedAt)
+        return failed
+      }
       // Planner.plan returns { ok, reply: { text, latencyMs, usage, finish } };
       // tests may inject the flatter { ok, text } shape.
       const reply = (outcome as any).reply
       const text = reply !== undefined && reply !== null ? String(reply.text ?? '') : String((outcome as any).text ?? '')
-      return { ok: true, text, usage: reply?.usage, latencyMs: reply?.latencyMs }
+      const success = { ok: true, text, usage: reply?.usage, latencyMs: reply?.latencyMs }
+      this.recordM2(tid, String(packet.op ?? 'unknown'), success, startedAt)
+      return success
     } catch (error) {
-      return { ok: false, reason: String((error as Error)?.message ?? error) }
+      const failed = { ok: false, reason: String((error as Error)?.message ?? error) }
+      this.recordM2(tid, String(packet.op ?? 'unknown'), failed, startedAt)
+      return failed
     }
   }
 
@@ -1090,6 +1237,18 @@ export class DevController {
         eid = undefined
       }
     }
+    // G6 signals: only concrete, evidence-bearing events reach M2.ADVISE.
+    if (kind === 'change') {
+      const outside = scopeOutsideSignal({ name, rawPath, rel, eid })
+      if (outside !== undefined) (turn.adviceSignals ??= []).push(outside)
+      if (rel !== undefined) {
+        const prior = turn.reads?.get(rel)
+        if (prior !== undefined) {
+          const conflict = writeConflictSignal({ rel, prior, currentDigest: this.digest(turn.workspace.root, rel) })
+          if (conflict !== undefined) (turn.adviceSignals ??= []).push(conflict)
+        }
+      }
+    }
     turn.pendingCalls.set(callId, { name, args, eid, kind, rel, note })
   }
 
@@ -1112,6 +1271,11 @@ export class DevController {
           if (digest !== undefined) {
             store.insertObservedFile(turn.task.tid, turn.workspace.wid, attempt.eid, attempt.rel, digest)
             store.setFileState(turn.workspace.wid, attempt.rel, digest, this.options.clock?.() ?? Date.now())
+            // Remember the version M1 just saw/wrote, for later write-conflict checks.
+            const kind = attempt.kind ?? this.toolKind(attempt as any)
+            if (attempt.eid !== undefined && (kind === 'read' || kind === 'change')) {
+              (turn.reads ??= new Map()).set(attempt.rel, { eid: attempt.eid, digest })
+            }
           }
         }
       } catch (error) {
@@ -1219,6 +1383,8 @@ export class DevController {
     const facts = this.captureEvidence(turn)
     const task = store.getTask(turn.task.tid)
     if (task === undefined) { this.active.delete(agent); return }
+    const m1Hints = this.metricsFor(task.tid)
+    if (turn.observer.usage !== undefined) m1Hints.m1Usage = { ...turn.observer.usage }
     if (turn.pendingCalls.size > 0 && turn.stage !== undefined) {
       // A tool call started but never returned. Do not review or finish: park
       // the task as interrupted; Continue will refuse if a write/test outcome
@@ -1246,6 +1412,7 @@ export class DevController {
       } else {
         store.updateTask(task.tid, { state: 'cancelled', waitReason: null, resumeSid: null })
       }
+      if (text !== '') this.finalizeMetrics(task.tid, this.options.clock?.() ?? Date.now())
       this.clearOwnerLock(turn.ownerKey)
       this.active.delete(agent)
       return
@@ -1275,7 +1442,7 @@ export class DevController {
       handoff,
     }
     const packet = makeM2(event, data)
-    const outcome = packet === null ? { ok: false, reason: 'review deadline exhausted' } : await this.callM2(agent, packet, payload.signal)
+    const outcome = packet === null ? { ok: false, reason: 'review deadline exhausted' } : await this.callM2(agent, packet, payload.signal, task.tid)
     let reply: any
     if (outcome?.ok === true) reply = parseReply(outcome.text)
     const current = store.getTask(task.tid)!
@@ -1327,6 +1494,7 @@ export class DevController {
         if (pending.length > 0) store.landUserInputs(task.tid, target === 'changed' ? current.epoch + 1 : current.epoch)
       })
       this.queueArchive(turn, { sid: turn.stage!.sid, assignment: turn.assignment, text, facts })
+      this.finalizeMetrics(task.tid, this.options.clock?.() ?? Date.now())
       this.clearOwnerLock(turn.ownerKey)
       this.active.delete(agent)
       return
@@ -1372,6 +1540,9 @@ export class DevController {
       turn.observer.reset()
       turn.captures = []
       turn.pendingCalls.clear()
+      turn.adviceSignals = []
+      turn.adviceGate = undefined
+      turn.reads = undefined
       turn.requestId = `m2-${globalThis.crypto.randomUUID()}`
       const notice = makeM1({
         op: 'assign', devMode: true, first: false, changed: target === 'changed', final: turn.final,
@@ -1383,6 +1554,7 @@ export class DevController {
 
   /** One fallback attempt: hand the remaining list back to M1, then stop orchestrating. */
   private async enterFallback(agent: any, turn: DevTurn, facts: any[]): Promise<void> {
+    if (!turn.fallbackUsed) this.noteFallback(turn.task.tid)
     if (turn.fallbackUsed) {
       // No second attempt: close what we have and let the turn end.
       const store = this.store
@@ -1390,6 +1562,7 @@ export class DevController {
         store.updateStage(turn.task.tid, turn.stage.sid, { state: 'accepted', report: { fallback: true } })
         store.updateTask(turn.task.tid, { state: 'done', waitReason: null, resumeSid: null })
       }
+      this.finalizeMetrics(turn.task.tid, this.options.clock?.() ?? Date.now())
       this.clearOwnerLock(turn.ownerKey)
       this.active.delete(agent)
       return
