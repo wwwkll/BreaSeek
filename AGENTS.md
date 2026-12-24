@@ -24,7 +24,7 @@
 
 - 现有测试（在仓库根执行，输出为准）：`node test/load.test.mjs`（模块加载）、`node test/offline.test.mjs`（纯函数、模板）、`node test/sim.test.mjs` 和 `node test/classify.test.mjs`（假宿主驱动真实 `Orchestrator`/`Workflow`）。
 - 研发模式设计检查（不启动 DSH、不调模型）：`node docs/06-研发模式V1/coding-mode-v1.check.mjs`（SQLite 设计，当前 16 项）与 `node docs/06-研发模式V1/coding-prompts-v1.check.mjs`（提示词/资料装配，当前 24 项）。
-- 研发模式实现测试（假宿主、临时目录或内存库，不启动 DSH、不调真实模型）：`node test/dev-store.test.mjs`（11 项）、`node test/dev-scope.test.mjs`（42 项）、`node test/dev-observations.test.mjs`（24 项）、`node test/dev-prompts.test.mjs`（5 项）、`node test/dev-controller.test.mjs`（18 项）、`node test/dev-knowledge.test.mjs`（16 项）、`node test/dev-advice.test.mjs`（7 项）、`node test/dev-material-runtime.test.mjs`（9 项）、`node test/dev-plugin-apply.test.mjs`（6 项，假 Cordis 宿主加载真实 `apply()`）。这些只验证控制流与协议，不证明真实宿主监听器、SQLite 插件进程或真实模型行为。
+- 研发模式实现测试（假宿主、临时目录或内存库，不启动 DSH、不调真实模型）：`node test/dev-store.test.mjs`（11 项）、`node test/dev-scope.test.mjs`（42 项）、`node test/dev-observations.test.mjs`（24 项）、`node test/dev-prompts.test.mjs`（5 项）、`node test/dev-controller.test.mjs`（20 项）、`node test/dev-knowledge.test.mjs`（16 项）、`node test/dev-advice.test.mjs`（7 项）、`node test/dev-material-runtime.test.mjs`（9 项）、`node test/dev-plugin-apply.test.mjs`（6 项，假 Cordis 宿主加载真实 `apply()`）。这些只验证控制流与协议，不证明真实宿主监听器、SQLite 插件进程或真实模型行为。
 - **确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断，也不证明真实提速。** 真实验收必须实测模型、宿主与界面。汇报时写清“验证了什么 / 没验证什么”；`CHANGELOG.md` 记录过 `offline`/`sim` 存在既有失败，按基线逐条对比，不要把它们写成全绿，也不要靠调低阈值、删用例制造通过。
 - 改动运行时代码后至少跑受影响测试并报告真实计数；只改文档或设计样例时，至少跑相关离线检查。
 

@@ -34,7 +34,7 @@ import { collectTaskMetrics, writeTaskMetrics } from './metrics.ts'
 import type { M2CallMetric, MetricsHints, TaskMetricsRecord } from './metrics.ts'
 import { collectFileMaterials } from './material-runtime.ts'
 import type { ReadMaterialResult } from './material-runtime.ts'
-import { materialWindow } from './materials.ts'
+import { materialWindow, materialsReady } from './materials.ts'
 
 export interface WorkspaceInfo {
   kind: 'git' | 'dir'
@@ -126,6 +126,8 @@ interface PendingResume {
   request: string
   final: boolean
   notice: string
+  materialDocs?: any[]
+  materialView?: any
 }
 
 export interface DevStatus {
@@ -456,6 +458,9 @@ export class DevController {
       fallbackNotice: () => '',
     }
     turn.fallbackNotice = () => this.fallbackNotice(turn)
+    turn.materialDocs = pending.materialDocs
+    turn.materialView = pending.materialView
+    if (pending.materialView !== undefined) this.rememberMaterialView(turn, pending.materialView)
     return turn
   }
 
@@ -518,6 +523,43 @@ export class DevController {
       const set = seen.get(String(doc.id)) ?? new Set<string>()
       for (const passage of doc.passages ?? []) set.add(String(passage.id))
       seen.set(String(doc.id), set)
+    }
+  }
+
+  /** All real user inputs of a task, for rebuilding explicit-file materials on resume. */
+  private materialTextsFor(tid: string, fallback = ''): string[] {
+    try {
+      const bodies = (this.store?.listInputs(tid) ?? []).filter(input => input.source === 'user').map(input => input.body)
+      if (bodies.length > 0) return bodies
+    } catch { /* fall through */ }
+    return fallback === '' ? [] : [fallback]
+  }
+
+  /** Build an M1-facing material view for a resumed stage (only when fully ready). */
+  private materialViewFor(input: {
+    ownerKey: string; tid: string; epoch: number; sid: string; planRev: number
+    docs: any[]; seen?: Map<string, Set<string>>; onlyIfReady?: boolean
+  }): any | undefined {
+    if (input.docs.length === 0) return undefined
+    try {
+      const current = {
+        devMode: true, stopped: false, expired: false, revoked: false, op: 'start',
+        ownerKey: input.ownerKey, tid: input.tid, epoch: input.epoch, sid: input.sid,
+        planRev: input.planRev, sourceRev: 0, decisionId: `m1mat-${globalThis.crypto.randomUUID()}`,
+      }
+      const docs = input.docs.map(doc => ({
+        ...doc,
+        initial: [...new Set([...(doc.initial ?? []), ...(input.seen?.get(String(doc.id)) ?? [])])],
+      }))
+      const window = materialWindow(current, docs, {
+        objectiveKnown: true, requirementSource: 'selected', usedDecisions: new Set<string>(),
+      })
+      const view = window.view(current)
+      if (input.onlyIfReady === true && !materialsReady(view)) return undefined
+      return view
+    } catch (error) {
+      this.log('coding resume material view skipped: %s', String((error as Error)?.message ?? error))
+      return undefined
     }
   }
 
@@ -915,6 +957,11 @@ export class DevController {
       const goal = this.goalFor(task.tid, task2.turnKey)
       const facts = this.factsFromObservations(task.tid, stage.sid)
       const shared = this.sharedFor(bound)
+      const materialDocs = await this.collectMaterials(agent, bound.root, this.materialTextsFor(task.tid, goal))
+      const materialView = this.materialViewFor({
+        ownerKey, tid: task.tid, epoch: task2.epoch, sid: nextStage!.sid, planRev: task2.planRev,
+        docs: materialDocs, onlyIfReady: true,
+      })
       const notice = makeM1({
         op: 'restore', devMode: true, init: false, final,
       }, {
@@ -925,9 +972,11 @@ export class DevController {
           requestId: '', fallbackNotice: () => '',
         } as any, facts, []),
         assignment, facts: [...facts, ...this.sharedFacts(shared, bound.wid)], gaps: [], pending: [],
+        ...(materialView === undefined ? {} : { materials: materialView }),
       })!.notice
       this.pendingResume.set(agent, {
         ownerKey, workspace: bound, task: task2, stage: nextStage!, assignment, request: goal, final, notice,
+        materialDocs, materialView,
       })
       try {
         agent.followup?.(internalControl(0, 1, notice, 'COG-1 coding resume'))
@@ -959,6 +1008,7 @@ export class DevController {
     const goal = this.goalFor(task.tid, task.turnKey)
     const facts = this.factsFromObservations(task.tid, stage.sid)
     const shared = this.sharedFor(workspace)
+    const materialDocs = await this.collectMaterials(agent, workspace.root, this.materialTextsFor(task.tid, goal))
     store.transaction(() => {
       store.appendContinueInput(task.tid)
       store.updateTask(task.tid, { state: 'open', waitReason: null, resumeSid: null })
@@ -969,8 +1019,10 @@ export class DevController {
       planRev: current.planRev, epoch: current.epoch, inputSeq: current.inputSeq, request: goal,
       observer: new StreamObserver(), pendingCalls: new Map(), captures: [], final, fallback: false, fallbackUsed: false,
       abort: new AbortController(), requestId: `m2-${globalThis.crypto.randomUUID()}`, fallbackNotice: () => '',
+      materialDocs,
     }
-    const packet = makeM2({ op: 'review', devMode: true, changed: false, final, init: false, recovered: true }, {
+    const event = { op: 'review', devMode: true, changed: false, final, init: false, recovered: true }
+    const data = {
       request: goal,
       corrections: [],
       ledger: this.ledgerFor(turn, facts, []),
@@ -984,9 +1036,25 @@ export class DevController {
         summary: text === '' ? 'M1 未留下公开交接文字。' : text,
         checked: [], unverified: [], evidenceIds: facts.map(fact => fact.id),
       },
+    }
+    const allowBase = {
+      workspaceIds: [workspace.wid],
+      kinds: ['investigate', 'implement', 'fix', 'verify'],
+      evidenceIds: facts.map(fact => fact.id),
+      delivered: text !== '',
+      actionable: Array.isArray(assignment?.remaining) ? assignment.remaining : [],
+      stageMet: true,
+      newAction: true,
+      devMode: true,
+    }
+    const planned = await this.planWithMaterials(agent, turn, {
+      op: 'review', event, baseData: data, allow: allowBase,
+      deadlineMs: this.options.maxReviewMs ?? 3000, docs: materialDocs,
+      epoch: current.epoch, planRev: current.planRev, sid: stage.sid, signal: undefined,
     })
-    const outcome = packet === null ? { ok: false, reason: 'review deadline exhausted' } : await this.callM2(agent, packet, undefined, current.tid)
-    const reply = outcome?.ok === true ? parseReply(outcome.text) : undefined
+    const outcome = planned.outcome
+    const reply = planned.reply
+    turn.materialView = planned.view
     // A real user message arriving during the review takes priority: the stale
     // review result must not advance the task or overwrite that input.
     const live = store.getTask(task.tid)
@@ -997,19 +1065,8 @@ export class DevController {
       return { ok: false, text: '复核期间收到新的用户消息，本次继续结果已失效；请直接处理新消息。' }
     }
     if (live.state !== 'open') return { ok: false, text: '任务状态已改变，本次继续结果已失效。' }
-    const remaining = Array.isArray(assignment?.remaining) ? assignment.remaining : []
-    const allowed = {
-      workspaceIds: [workspace.wid],
-      kinds: ['investigate', 'implement', 'fix', 'verify'],
-      evidenceIds: facts.map(fact => fact.id),
-      delivered: text !== '',
-      actionable: remaining,
-      stageMet: true,
-      newAction: true,
-      devMode: true,
-    }
-    const valid = outcome?.ok === true && reply !== undefined &&
-      (reply.decision === 'need_materials' ? false : checkReply('review', reply, allowed))
+    const valid = outcome?.ok === true && reply !== undefined && reply.decision !== 'need_materials' &&
+      checkReply('review', reply, planned.allow)
     if (!valid) {
       // Keep the original interrupted state untouched; the report is still there
       // for a later Continue attempt.
@@ -1056,10 +1113,12 @@ export class DevController {
     }, {
       assignment: nextAssignment, facts: [...facts, ...this.sharedFacts(shared, workspace.wid)], gaps: [],
       ledger: this.ledgerFor({ ...turn, assignment: nextAssignment, epoch, planRev, final: nextFinal, task: updated } as any, facts, []),
+      ...(planned.view === undefined ? {} : { materials: planned.view }),
     })!.notice
     this.pendingResume.set(agent, {
       ownerKey, workspace, task: updated, stage: nextStage!, assignment: nextAssignment,
       request: goal, final: nextFinal, notice,
+      materialDocs, materialView: planned.view,
     })
     try {
       agent.followup?.(internalControl(0, 1, notice, 'COG-1 coding continue next stage'))

@@ -28,7 +28,7 @@
 | `test/dev-knowledge` | 16/16 | 发布/证据/版本/撤回/隔离/导出 | 真实 `CAPTURE/CURATE` JSON、多进程并发 |
 | `test/dev-advice` | 7/7 | 信号检测、提示校验与预算、指标计算/落盘 | 真实 M2.ADVISE、真实冲突时机 |
 | `test/dev-material-runtime` | 9/9 | 显式路径提取、分块、失败/截断文档、注入 reader、宿主编排失败路径 | 真实 `read` schema 与 `ctx.tools.execute` |
-| `test/dev-controller` | 18/18 | 阶段循环、Continue、插话、归档、提醒、材料 `need_materials` 与指标 | 真实主机监听器顺序、真实模型/宿主 |
+| `test/dev-controller` | 20/20 | 阶段循环、Continue、插话、归档、提醒、材料 `need_materials`、Continue 材料恢复与指标 | 真实主机监听器顺序、真实模型/宿主 |
 | `test/dev-plugin-apply` | 6/6 | 假 Cordis 宿主上真实 `apply()` 的双章节/工具/命令/监听器注册、模式门控与注销 | 真实 Cordis 生命周期、依赖注入、UI |
 | `offline` / `sim` / `classify` | 15 / 14 / 4 失败 | 与 G0 基线一致，未新增失败 | 既有失败已修复 |
 | 设计检查 | 16/16、24/24 | SQL 与提示词装配离线自洽 | 真实运行 |
@@ -73,7 +73,7 @@
 - **模型**：M2 `reasoningEffort=low/off` 是否被 provider 接受未验证；`CAPTURE/CURATE/ADVISE` 真实 JSON 质量未知；未验证真实提速。
 - **范围**：`scope.ts` 把 `ctx.workingDirectory.get()` 纳入授权根；若宿主把工作目录切到沙箱授权外，可能比严格授权更宽，需按真实宿主收紧。
 - **主题键**：`knowledgeTopic` 按目标文本规范化（96 字符截断、无哈希）；措辞不同的同一业务主题不会自动归并。
-- **材料**：长文件分块与初始/补读预算为 6000/6000 字符；`materialSeen` 以 `D1..` 编号记忆，若用户中途改口增加/减少文件导致编号变化，可能重复/漏预取；Continue 恢复未接材料快照。
+- **材料**：长文件分块与初始/补读预算为 6000/6000 字符；`materialSeen` 以 `D1..` 编号记忆，若用户中途改口增加/减少文件导致编号变化，可能重复/漏预取；Continue/恢复会从任务真实用户输入重建材料，但已读块记忆不持久化，长文件在恢复后可能需要再次补读；中断恢复只在材料完整时注入 `M1.DOCUMENT`。
 - **指标**：M1 用量仅最后一次流尝试；测试时钟固定时耗时为 0；跨重启不合并历史。
 - **多实例**：owner 锁基于锁文件 PID；未做真实跨进程并发/陈旧锁竞争验收。
 
