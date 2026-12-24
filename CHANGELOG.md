@@ -298,6 +298,18 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 
 ---
 
+## v3.44（复核 `finish` 直接生效：不再被 start 的 `remaining` 否决）
+
+**真实桌面任务 `t-124c501e` 暴露：M2 review 调用成功返回却被校验丢弃，随后 fallback 覆盖阶段报告**（2026-12-24）
+
+- 现象：`metrics/t-124c501e-….json` 记录 `m2.calls: start ok=true 1741ms、review ok=true 1950ms`、`m2.fallbacks: 1`；最终 stage 为 `accepted {text, fallback:true}`，没有 review。M1 回答到 fallback 通知间隔约 1.99s，小于 3s 截止时间，排除超时。
+- 根因：start 的 assignment 带非空 `remaining`（`["根据调查结论决定修复或验证 review 启动"]`）；review 校验把 `remaining` 当 `actionable`，而 `finish` 要求 `actionable.length === 0`。M2 review 返回 `finish`（或形状无效）后 `valid=false`，回复未落盘；fallback 收尾又覆盖 stage report，导致“M2 写了但没写进来”。
+- 修复：review 的 `finish` 改为只要 `delivered=true` 即可生效，不再要求 `actionable` 为空；`remaining` 仅作为 start 的计划提示，完成与否由复核判断。`M2.REVIEW` 的“不得用 finish 掩盖仍能完成的工作”提示保留，但不再由程序用静态 `remaining` 否决复核。
+- 验证：`dev-controller` 新增“start remaining 非空 + review finish 被接受并落盘”回归测试（24 项）；`dev-prompts` 增加对应校验断言；同步设计样例与 `coding-prompts-v1.check.mjs`（24 项）。`dev-*` 合计 **150 项通过**；设计检查 16/16、24/24；`load` 通过。
+- 未验证：桌面需重启加载 v3.44 后复测同一场景；真正 JSON 无效/形状错误的 review 仍走 fallback，且被拒原文尚未落盘（仅能靠 metrics 判断 provider 成功）；G7 其余桌面项（Continue/重启/归档/插话等）仍未验收。
+
+---
+
 ## 证据边界
 
 - **v2.1–v3.29**：有逐轮迭代报告（`docs/04-迭代记录/`）、自动化测试基线（`load` 38 / `offline` 330 / `sim` 156）、以及验收与复核文档。确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断。
@@ -314,6 +326,7 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 - **v3.41**：修 M2 字符串 content 根因后，CLI headless 真实模型下编码任务与显式文件材料任务均 `done`（含 M2 start/review、证据、review finish）；仍为 CLI headless + 测试 hook，不是桌面验收；Continue/重启/真实流事件/知识提醒与提速未验收；G7 仍未通过；既有失败未消失。
 - **v3.42**：CLI headless 真实模型下实现任务证据/指标落盘、知识归档在进程存活时成功；one-shot 退出会截断后台归档；跨会话复用与桌面知识归档未验收；G7 仍未通过；既有失败未消失。
 - **v3.43**：CLI headless 真实模型下第二个会话 M2 start/review 的 `shared` 收到上一会话知识，跨会话复用链路走通；失效/隔离/撤回、桌面归档与 G7 仍未验收；既有失败未消失。
+- **v3.44**：修复桌面 `t-124c501e` 暴露的 review `finish` 被静态 `remaining` 否决的问题；review 调用成功（`ok=true`）但校验失败时不再丢弃 finish；150 项 dev 测试通过；桌面需重启后复测；G7 其余项与真实模型异常回复仍未验收；既有失败未消失。
 - **未验证项**：真实模型复跑、真实浏览器截图、provider 缓存命中均需另行验收，详见 `docs/05-迭代总结/迭代总览.md` 第 5、7 节与 `docs/04-迭代记录/ITERATION-v3.33.md`。
 
 ## 相关文档

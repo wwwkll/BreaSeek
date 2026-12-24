@@ -203,7 +203,7 @@ export function checkReply(op, result, allow={}) {
   switch (op) {
     case 'start': return exact(result,['target','assignment'])&&target(result.target)&&assignment(result.assignment)
     case 'review': return targetWhy(['needs_user']) ||
-      (targetWhy(['finish']) && allow.delivered===true && Array.isArray(allow.actionable) && allow.actionable.length===0) ||
+      (targetWhy(['finish']) && allow.delivered===true) ||
       (exact(result,['target','decision','next'])&&target(result.target)&&result.decision==='next'&&allow.stageMet===true&&assignment(result.next)) ||
       (exact(result,['target','decision','next'])&&target(result.target)&&result.decision==='revise'&&allow.newAction===true&&assignment(result.next))
     case 'advise': return lone('silent') ||

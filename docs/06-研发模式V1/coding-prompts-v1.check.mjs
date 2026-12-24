@@ -226,9 +226,11 @@ check('同一决策重建材料窗口不能重复补读',()=>{
   assert(!b.view(ctx).canRequest)
   assert.throws(()=>input([req],options).read(ctx,ask))
 })
-check('未交付、有可执行缺口或无新动作时拒绝错误结束和循环',()=>{
+check('未交付或无新动作时拒绝错误结束和循环；已交付的 finish 不再被 start 的 remaining 否决',()=>{
   const end=review({decision:'finish',reason:'全部完成'})
-  assert(!checkReply('review',end,{delivered:true,actionable:['新增未测']}))
+  // Review is the completion judge: start's remaining is a plan hint, not a veto.
+  assert(checkReply('review',end,{delivered:true,actionable:['新增未测']}))
+  assert(checkReply('review',end,{delivered:true,actionable:[]}))
   assert(!checkReply('review',end,{delivered:false,actionable:[]}))
   assert(!checkReply('review',review({decision:'next',next:investigate}),{...allow,stageMet:false}))
   assert(!checkReply('review',review({decision:'revise',next:investigate}),{...allow,newAction:false}))

@@ -248,7 +248,11 @@ export function checkReply(op: string, result: any, allow: any = {}): boolean {
       return exact(result, ['target', 'assignment']) && target(result.target) && assignment(result.assignment)
     case 'review':
       return targetWhy(['needs_user']) ||
-        (targetWhy(['finish']) && allow.delivered === true && Array.isArray(allow.actionable) && allow.actionable.length === 0) ||
+        // Review is the completion judge. Start's `remaining` is a plan hint, not a
+        // veto: if review returns finish after M1 delivered, accept it. Rejecting
+        // finish solely because the start plan listed follow-ups made every such
+        // turn fall back without recording the review.
+        (targetWhy(['finish']) && allow.delivered === true) ||
         (exact(result, ['target', 'decision', 'next']) && target(result.target) && result.decision === 'next' && allow.stageMet === true && assignment(result.next)) ||
         (exact(result, ['target', 'decision', 'next']) && target(result.target) && result.decision === 'revise' && allow.newAction === true && assignment(result.next))
     case 'advise':
