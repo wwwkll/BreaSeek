@@ -30,6 +30,8 @@ import { registerSvgFigureTool } from './figure.ts'
 import { registerChartTool } from './chart.ts'
 import { registerWebImageTool } from './web-image.ts'
 import { VisualDraftStore } from './visual-draft.ts'
+import { DevController } from './dev/controller.ts'
+import { resolveSessionWorkspace } from './dev/scope.ts'
 
 export const name = 'cog-1'
 export { Config }
@@ -135,6 +137,26 @@ export function apply(ctx: any, rawConfig: any): void {
       ctx.effect(() => workflow.extraListeners?.(ctx) ?? (() => {}), `cog-1: ${workflow.name} listeners`)
     }
   }
+
+  // Coding mode V1 (dev): a separate controller owns the dev stage loop while
+  // the research workflow above stays mounted for research turns. Both are
+  // gated by the per-session three-state mode; neither injects in the other.
+  const dev = new DevController(ctx, config, log, {
+    resolveScope: async (agent: unknown) => {
+      const result = await resolveSessionWorkspace(ctx, agent)
+      if (!result.ok) throw new Error(result.error)
+      return result.scope
+    },
+  })
+  ctx.effect(() => dev.attach(), 'cog-1: coding mode controller')
+  ctx.effect(() => ctx.systemPrompt.section({
+    name: 'cog-1:coding',
+    order: SECTION_ORDER + 1,
+    text: (context: { agent?: unknown }) => {
+      if (context.agent === undefined) return ''
+      try { return dev.sectionText(context.agent) } catch { return '' }
+    },
+  }), 'cog-1: coding mode prompt section')
 
   const statusOf = (agent: unknown): Record<string, unknown> => workflow === undefined
     ? { plugin: 'cog-1', workflow: 'off', enabled: true, orchestrated: false }
@@ -420,6 +442,7 @@ export function apply(ctx: any, rawConfig: any): void {
           },
         }) as unknown as Record<string, unknown>,
         clientReport: lastClientReport,
+        coding: dev.status(agent),
         mode: {
           selected: selectedMode(sessionId) ?? null,
           effective: effectiveMode(sessionId, config),
@@ -491,7 +514,7 @@ export function apply(ctx: any, rawConfig: any): void {
       name: 'cog1',
       description: 'Select per-session mode (off, research, dev), resume an interrupted dev task, or inspect COG-1 state.',
       input: { hint: 'on | off | mode off|research|dev|status | continue | status | state | inspect | set thinking <mode> [budget <chars>] | reset | client <step>' },
-      handler: (invocation: { agent?: { id?: string }; rawInput?: string }) => {
+      handler: async (invocation: { agent?: { id?: string }; rawInput?: string }) => {
         const sessionId = String(invocation.agent?.id ?? '')
         const argument = String(invocation.rawInput ?? '').trim().toLowerCase()
         if (argument === 'mode' || argument.startsWith('mode ')) {
@@ -530,12 +553,8 @@ export function apply(ctx: any, rawConfig: any): void {
           }
         }
         if (argument === 'continue') {
-          if (effectiveMode(sessionId, config) !== 'dev') {
-            return { kind: 'error', text: '当前会话未开启开发模式，没有可继续的研发任务。' }
-          }
-          // G1 only opens the entry; the task store and resume checks arrive
-          // with the dev controller. Reject explicitly rather than pretending.
-          return { kind: 'error', text: '当前没有可继续的研发任务（开发模式的任务状态尚未接入）。' }
+          const outcome = await dev.requestContinue(invocation.agent)
+          return { kind: outcome.ok ? 'success' : 'error', text: outcome.text }
         }
         if (argument === 'client' || argument.startsWith('client ')) {
           // The Client half's only readable channel. Treated as a report, never
@@ -552,6 +571,7 @@ export function apply(ctx: any, rawConfig: any): void {
             ...state,
             effective: effectiveMode(sessionId, config),
             workflow: workflow === undefined ? 'off' : workflow.name,
+            coding: dev.status(invocation.agent),
             settings: getSessionSettings(sessionId),
           }) }
         }

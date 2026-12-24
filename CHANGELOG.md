@@ -183,6 +183,19 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 
 ---
 
+## v3.35（研发模式 V1：G2 身份证据 + G3/G4 阶段循环、继续与插话核心）
+
+**开发模式从模式入口推进到可脚本验证的阶段循环**（2026-12-24）
+
+- **工作区身份**：新增 `src/dev/scope.ts`。按 `git --no-optional-locks -C … rev-parse --path-format=absolute --show-toplevel --git-common-dir` 解析公共 Git 目录与工作树；工作树共享项目身份、各自工作区隔离；独立克隆、嵌套仓库、无 Git 目录、越界/符号链接和 Windows 大小写按设计处理；宿主 API 缺失时保守回退并记录警告。
+- **本地存储与证据**：新增 `src/dev/store.ts`、`schema.ts`、`prompts.ts`、`prompt-text.ts`、`materials.ts`、`observations.ts`。SQLite 动态加载 `node:sqlite`，库位于 `~/.dsh/storages/cog1-dev.sqlite`（`DSH_HOME` 优先），不向项目目录写库；运行时 schema 与设计 SQL 逐对象一致；`user_version` 不匹配、缺表或未来版本都拒绝修改。工具证据在调用开始时先记为 `unknown`，结果返回后更新，未返回的调用保持未知；纯消息采集器作为离线/补充路径。
+- **阶段循环（G3）**：新增 `src/dev/controller.ts`。开发回合先由 M2 `start` 选一步（等待上限 4 秒，轻量思考请求级 `reasoningEffort=low`），M1 收到 `M1.BASE` + 阶段提示；M1 交接后程序采集证据并调用一次 M2 `review`（3 秒），按 `next/revise/finish/needs_user` 与 `target` 执行。支持 `M1.HANDOFF/DELIVER/REBASE/FALLBACK`、一次超时回退、`planRev` 与阶段状态推进；阶段切换通过 `agent.steer` 追加非空续写消息。
+- **继续与插话（G4）**：`/cog1 continue` 接入真实校验：仅开发模式、未完成任务为 `interrupted/interrupted`、恢复点有效、无待处理用户输入、无未返回写入/检查、无其他存活实例时才继续。中断阶段保留旧记录并创建同简报的新 `sid`（`M1.RESTORE`，不调用 `M2.START`）；`reported` 阶段重跑一次复核（`M2.RESTORE`）并按结果唤醒 M1 或结束。Continue 记为 `source=plugin/kind=continue/seq=NULL`，不增加 `input_seq`、`turn_key`、`epoch`。真实用户消息中途到达时记录 `interjection`、递增 `input_seq`、注入 `M1.INTERJECT`，由下一次 `review` 的 `newInputs` 判定 `same/changed`；`changed` 在同一任务内增加 `epoch` 并 `REBASE`。进程崩溃遗留的 `running/reported` 任务通过 owner 锁与数据库核对转为 `interrupted`；未返回的写入/检查保持未知并阻止继续。
+- **验证（确定性，假宿主）**：`dev-store` 11、`dev-scope` 42、`dev-observations` 24、`dev-prompts` 5、`dev-controller` 10，全部通过；`load` 覆盖新增模块。既有 `offline` 15 失败、`sim` 14 失败、`classify` 4 失败与 G0 基线逐项一致；SQLite 16/16、提示词/资料 24/24 仍通过。
+- **证据边界**：以上均为假宿主/合成消息/临时目录与系统 Node、随包 Electron-as-node 下的确定性测试；**未在运行中的桌面 DSH 插件进程内实测** `pre-step`/`turn-stopping`/`steer`/`followup`、`ctx.storage`、`node:sqlite`、`ctx.workingDirectory`/`sandboxPolicy` 或真实模型。M2 `reasoningEffort=low` 的 provider 支持未验证，不支持时按设计回退 M1。项目材料接入、跨会话知识共享/导出（G5）、提醒与指标（G6）和真实宿主验收（G7）尚未实现。
+
+---
+
 ## 证据边界
 
 - **v2.1–v3.29**：有逐轮迭代报告（`docs/04-迭代记录/`）、自动化测试基线（`load` 38 / `offline` 330 / `sim` 156）、以及验收与复核文档。确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断。
@@ -190,6 +203,7 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 - **v3.32**：有独立迭代报告与实测计数（见上），仍是代码 + 确定性测试，未真实模型复跑。
 - **v3.33**：有独立迭代报告与实测计数（见上）；确定性测试 + 代码审查，未真实模型复跑，`offline` / `sim` / `requirements` 仍有既有失败，不能写成全部通过。
 - **v3.34**：G0 设计 + G1 模式入口；确定性测试与宿主源码/日志探针，未真实模型或浏览器界面验收；`offline` / `sim` / `classify` 仍有既有失败，不能写成全部通过；完整研发流程与 Continue 恢复尚未接入。
+- **v3.35**：G2 身份/证据与 G3/G4 阶段循环、Continue、插话核心；全部为假宿主/合成数据测试，未在运行中的 DSH 插件进程或真实模型上验收；G5–G7 未完成；`offline` / `sim` / `classify` 仍有既有失败。
 - **未验证项**：真实模型复跑、真实浏览器截图、provider 缓存命中均需另行验收，详见 `docs/05-迭代总结/迭代总览.md` 第 5、7 节与 `docs/04-迭代记录/ITERATION-v3.33.md`。
 
 ## 相关文档

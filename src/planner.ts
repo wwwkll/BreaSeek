@@ -33,6 +33,13 @@ export interface PlanRequest {
    * the authoritative distinction; see §4.2).
    */
   purpose?: PlanPurpose
+  /**
+   * Request-level reasoning effort override (coding mode V1). When present it
+   * wins over the session/global thinking settings for this call only; pass
+   * `'off'` for archive/advice and `'low'` for a verified light-thinking route.
+   * Omit it (the default) to keep the existing behavior untouched.
+   */
+  reasoningEffort?: string
 }
 
 /**
@@ -299,13 +306,19 @@ export class Planner {
     // meaning (`'off'` default sends `'off'`; `''` omits; any other explicit id
     // is sent as-is for migration).
     const purpose = request.purpose ?? purposeForOperation(request.op)
-    const sessionMode = getSessionThinkingMode(request.sessionId)
-    const thinkingMode = request.thinkingMode ?? sessionMode
-    if (thinkingMode !== undefined) {
-      const effort = resolveReasoningEffort(thinkingMode, purpose)
-      if (effort !== undefined) options.reasoningEffort = effort
-    } else if (this.config.m2ReasoningEffort !== '') {
-      options.reasoningEffort = this.config.m2ReasoningEffort
+    if (request.reasoningEffort !== undefined) {
+      // Coding-mode request-level choice: one call only, never persisted into
+      // the session settings or global config.
+      options.reasoningEffort = request.reasoningEffort
+    } else {
+      const sessionMode = getSessionThinkingMode(request.sessionId)
+      const thinkingMode = request.thinkingMode ?? sessionMode
+      if (thinkingMode !== undefined) {
+        const effort = resolveReasoningEffort(thinkingMode, purpose)
+        if (effort !== undefined) options.reasoningEffort = effort
+      } else if (this.config.m2ReasoningEffort !== '') {
+        options.reasoningEffort = this.config.m2ReasoningEffort
+      }
     }
     let text = ''
     let finish = 'unknown'
