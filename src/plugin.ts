@@ -19,7 +19,8 @@ import { Config, resolveConfig } from './config.ts'
 import { Orchestrator, RUNTIME_BUILD } from './orchestrator.ts'
 import { SerialOrchestrator } from './serial.ts'
 import { Tracer } from './trace.ts'
-import { describe, hydrate, hydrateSettingsTable, isOn, getSessionSettings, markSettingsPersisted, requestFor, resetSessionSettings, snapshot, snapshotSettingsTable, subscribe, subscribeSettings, updateSessionSettings } from './switch.ts'
+import { describe, effectiveMode, hydrate, hydrateModes, hydrateSettingsTable, getSessionSettings, markSettingsPersisted, requestFor, resetSessionSettings, selectMode, selectedMode, snapshotModes, snapshotSettingsTable, subscribe, subscribeSettings, updateSessionSettings } from './switch.ts'
+import type { SessionMode } from './switch.ts'
 import { bindWorkflows, createWorkflow } from './workflows.ts'
 import type { Workflow } from './workflows.ts'
 import { inspect } from './diagnostics.ts'
@@ -109,7 +110,7 @@ export function apply(ctx: any, rawConfig: any): void {
   // The composer switch is also the trace switch: a session BreaSeek never
   // orchestrates must not grow a passive M1 transcript. `alwaysOn` experiments
   // are intentionally traced without the toggle.
-  tracer.setSessionFilter((sessionId) => config.alwaysOn || isOn(sessionId))
+  tracer.setSessionFilter((sessionId) => effectiveMode(sessionId, config) !== 'off')
   bindWorkflows({ Orchestrator, SerialOrchestrator })
   const workflow: Workflow | undefined = createWorkflow(config.mode, ctx, config, log, tracer)
 
@@ -195,7 +196,7 @@ export function apply(ctx: any, rawConfig: any): void {
   // already forgotten, and the turns run un-orchestrated with no visible cause.
   ctx.effect(() => {
     let unit: any = null
-    let previous = snapshot()
+    let previousModes: Record<string, SessionMode> = snapshotModes()
     let previousSettingsIds: string[] = []
     let stopped = false
 
@@ -243,8 +244,11 @@ export function apply(ctx: any, rawConfig: any): void {
         unit = await facet.open({ name: 'cog1', version: 1, tables: ['switch', 'settings'], hasGlobal: false })
         const loaded = await unit.loadAll()
         const table = loaded?.tables?.switch
-        if (table !== null && typeof table === 'object') hydrate(Object.keys(table))
-        previous = snapshot()
+        if (table !== null && typeof table === 'object') {
+          hydrate(Object.keys(table))
+          hydrateModes(table)
+        }
+        previousModes = snapshotModes()
         switchPersistence = 'storage'
         try {
           const settingsTable = loaded?.tables?.settings
@@ -265,14 +269,17 @@ export function apply(ctx: any, rawConfig: any): void {
 
     const unsubscribe = subscribe((value) => {
       if (stopped) return
-      const next = value.on
-      const added = next.filter((id) => !previous.includes(id))
-      const removed = previous.filter((id) => !next.includes(id))
-      previous = [...next]
+      const next = value.modes
+      // Rows in the existing `switch` table now carry {on, mode}: research is
+      // on, while explicit off/dev rows are retained so a restart cannot let
+      // alwaysOn silently turn them back into research.
+      const changed = Object.entries(next).filter(([id, mode]) => previousModes[id] !== mode)
+      const removed = Object.keys(previousModes).filter((id) => !(id in next))
+      previousModes = { ...next }
       if (unit === null) return
       void (async () => {
         try {
-          for (const id of added) await unit.putRecord('switch', id, { on: true })
+          for (const [id, mode] of changed) await unit.putRecord('switch', id, { on: mode === 'research', mode })
           for (const id of removed) await unit.deleteRecord('switch', id)
         } catch {
           // Memory stays authoritative; the next change writes the whole state
@@ -413,6 +420,14 @@ export function apply(ctx: any, rawConfig: any): void {
           },
         }) as unknown as Record<string, unknown>,
         clientReport: lastClientReport,
+        mode: {
+          selected: selectedMode(sessionId) ?? null,
+          effective: effectiveMode(sessionId, config),
+          switch: describe(sessionId),
+          persistence: switchPersistence,
+          configured: config.mode,
+          alwaysOn: config.alwaysOn,
+        },
         switchPersistence,
         settingsPersistence,
         settingsComms,
@@ -474,11 +489,54 @@ export function apply(ctx: any, rawConfig: any): void {
   } else {
     ctx.effect(() => commands.register({
       name: 'cog1',
-      description: 'Arm or disarm COG-1 for the next turn; `state` returns JSON for the composer toggle.',
-      input: { hint: 'on | off | status | state | inspect | set thinking <mode> [budget <chars>] | reset | client <step>' },
+      description: 'Select per-session mode (off, research, dev), resume an interrupted dev task, or inspect COG-1 state.',
+      input: { hint: 'on | off | mode off|research|dev|status | continue | status | state | inspect | set thinking <mode> [budget <chars>] | reset | client <step>' },
       handler: (invocation: { agent?: { id?: string }; rawInput?: string }) => {
         const sessionId = String(invocation.agent?.id ?? '')
         const argument = String(invocation.rawInput ?? '').trim().toLowerCase()
+        if (argument === 'mode' || argument.startsWith('mode ')) {
+          const target = argument.slice('mode'.length).trim()
+          if (target === '' || target === 'status') {
+            const selected = selectedMode(sessionId) ?? null
+            return {
+              kind: 'success',
+              text: JSON.stringify({
+                selected,
+                mode: selected ?? 'off',
+                effective: effectiveMode(sessionId, config),
+                workflow: workflow === undefined ? 'off' : workflow.name,
+                persistence: switchPersistence,
+                configured: config.mode,
+              }),
+            }
+          }
+          if (target !== 'off' && target !== 'research' && target !== 'dev') {
+            return { kind: 'error', text: 'usage: /cog1 mode off|research|dev|status' }
+          }
+          if (config.mode === 'off' && target !== 'off') {
+            return { kind: 'error', text: 'COG-1 is disabled by configuration (mode=off); only /cog1 mode off applies.' }
+          }
+          selectMode(sessionId, target as SessionMode)
+          const effective = effectiveMode(sessionId, config)
+          if (effective !== target) {
+            return { kind: 'error', text: `mode ${target} did not take effect (effective=${effective}); check plugin configuration.` }
+          }
+          const label = target === 'research' ? '研究模式' : target === 'dev' ? '开发模式' : '关闭'
+          return {
+            kind: 'success',
+            text: target === 'off'
+              ? 'COG-1 已关闭：本会话下一回合按普通模式运行。'
+              : `COG-1 已切到${label}：下一回合生效；本回合已开始的流程不改变。`,
+          }
+        }
+        if (argument === 'continue') {
+          if (effectiveMode(sessionId, config) !== 'dev') {
+            return { kind: 'error', text: '当前会话未开启开发模式，没有可继续的研发任务。' }
+          }
+          // G1 only opens the entry; the task store and resume checks arrive
+          // with the dev controller. Reject explicitly rather than pretending.
+          return { kind: 'error', text: '当前没有可继续的研发任务（开发模式的任务状态尚未接入）。' }
+        }
         if (argument === 'client' || argument.startsWith('client ')) {
           // The Client half's only readable channel. Treated as a report, never
           // as a switch change: a broken Client must not move the switch.
@@ -487,9 +545,15 @@ export function apply(ctx: any, rawConfig: any): void {
           return { kind: 'success', text: 'ok' }
         }
         if (argument === 'state') {
-          // Machine-readable face used by the toggle. Keep the shape stable.
+          // Machine-readable face used by the toggle. Keep the old fields and
+          // add the resolved three-state mode.
           const state = describe(sessionId)
-          return { kind: 'success', text: JSON.stringify({ ...state, workflow: workflow === undefined ? 'off' : workflow.name, settings: getSessionSettings(sessionId) }) }
+          return { kind: 'success', text: JSON.stringify({
+            ...state,
+            effective: effectiveMode(sessionId, config),
+            workflow: workflow === undefined ? 'off' : workflow.name,
+            settings: getSessionSettings(sessionId),
+          }) }
         }
         if (argument === 'inspect') {
           return { kind: 'success', text: JSON.stringify(inspectOf(invocation.agent)) }
@@ -525,22 +589,23 @@ export function apply(ctx: any, rawConfig: any): void {
         }
         if (argument === '' || argument === 'status') {
           const state = describe(sessionId)
+          const selected = selectedMode(sessionId) ?? null
           return {
             kind: 'success',
-            text: `COG-1: ${state.on ? 'on' : 'off'}`
-              + (state.armedTurn === null ? '' : `; last orchestrated turn ${state.armedTurn}`)
-              + ` (workflow=${workflow === undefined ? 'off' : workflow.name})`,
+            text: `COG-1 mode: ${effectiveMode(sessionId, config)}`
+              + ` (selected=${selected ?? 'none'}; configured=${config.mode}; workflow=${workflow === undefined ? 'off' : workflow.name}; persistence=${switchPersistence})`
+              + (state.armedTurn === null ? '' : `; last orchestrated turn ${state.armedTurn}`),
           }
         }
         if (argument !== 'on' && argument !== 'off') {
-          return { kind: 'error', text: 'usage: /cog1 on | off | status | state | inspect | set … | reset' }
+          return { kind: 'error', text: 'usage: /cog1 on | off | mode off|research|dev|status | continue | status | state | inspect | set … | reset' }
         }
         const on = requestFor(sessionId, argument === 'on')
         return {
           kind: 'success',
           text: on
-            ? 'COG-1 on: every following turn of this session is orchestrated until you switch it off.'
-            : 'COG-1 off: this session runs the plain single model again.',
+            ? 'COG-1 研究模式已开启：本会话后续每回合走 BreaSeek 编排，直到你切换或关闭。'
+            : 'COG-1 已关闭：本会话按普通模式运行。',
         }
       },
     }), 'cog-1: per-turn switch command')

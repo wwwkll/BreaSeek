@@ -1,5 +1,4 @@
 # Development-only material: not part of the published plugin
-docs/
 test/
 skills/
 验收标准/
@@ -11,6 +10,8 @@ tools/setup-charts.ps1
 scripts/analyze-trace.mjs
 scripts/patch-orchestrator.mjs
 scripts/print-trace.mjs
+_tmp_m2/
+logs/
 
 # Runtime evidence: per-session JSONL traces contain real conversation
 # excerpts, so they stay local.

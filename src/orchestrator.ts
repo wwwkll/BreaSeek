@@ -39,7 +39,7 @@ import {
 import { arcGaps, emptyCognition, markChapterDone, mergeCognition } from './cognition.ts'
 import type { CognitiveState } from './cognition.ts'
 import { Tracer } from './trace.ts'
-import { claimTurn, getSessionSettings, getSessionThinkingMode, isOn, releaseTurn } from './switch.ts'
+import { claimTurn, getSessionSettings, getSessionThinkingMode, releaseTurn, researchActive, selectedMode } from './switch.ts'
 import { assessActivation, plansAtAll } from './activation.ts'
 import type { ActivationAssessment } from './activation.ts'
 import {
@@ -100,7 +100,7 @@ import type {
 
 type Log = (message: string, ...args: unknown[]) => void
 
-export const RUNTIME_BUILD = 'BreaSeek 2026-12-12 article/v3.33 context-speed-delivery'
+export const RUNTIME_BUILD = 'BreaSeek 2026-12-24 v3.34 coding-mode-g0-g1'
 
 /** Ablation: a deliberately non-creative planner contract. */
 const FIXED_PLAN_PROMPT = `You are a task splitter. Split the user's request into 4 sequential parts and execute them in order.
@@ -807,7 +807,7 @@ export class Orchestrator {
   sectionText(agent: any, context?: any): string {
     void context
     const enabled = this.config.enabled && !this.skip(agent)
-      && (this.config.alwaysOn || isOn(this.sid(agent)))
+      && researchActive(this.sid(agent), this.config)
     // Static executor guidance only: identical for DIRECT, orchestrated and
     // finished turns. Per-repo prefix-cache rule the static section never
     // carries mode, terminal state or the incoming goal; chapter briefs and
@@ -1019,9 +1019,17 @@ export class Orchestrator {
         this.tracer.record(this.sid(agent), 'cog/bypass', { turn: payload.turn, reason: 'host turn already closed' })
         return null
       }
-      // The user owns the switch: while it is on, every turn of this session is
-      // orchestrated. `alwaysOn` skips the switch for quality experiments that
-      // run inside delegated sessions, where nobody can press a button.
+      // Three-state mode is fixed per turn: dev or explicit off must never be
+      // taken over by the research workflow, even when `alwaysOn` is set.
+      if (!researchActive(this.sid(agent), this.config)) {
+        this.tracer.record(this.sid(agent), 'cog/bypass', { turn: payload.turn, reason: 'session mode is not research', goal: claimed,
+          mode: this.config.mode, enabled: this.config.enabled })
+        this.finishTurn(state, 'not-armed')
+        return null
+      }
+      // The user owns the switch: while it is on (or explicit research), every
+      // turn of this session is orchestrated. `alwaysOn` only fills in when the
+      // user never selected a mode.
       const armed = this.config.alwaysOn || claimTurn(this.sid(agent), payload.turn)
       if (!armed) {
         this.tracer.record(this.sid(agent), 'cog/bypass', { turn: payload.turn, reason: 'session switch is off', goal: claimed,
@@ -1029,7 +1037,7 @@ export class Orchestrator {
         this.finishTurn(state, 'not-armed')
         return null
       }
-      this.startTurn(state, payload, claimed, !this.config.alwaysOn)
+      this.startTurn(state, payload, claimed, !this.config.alwaysOn || selectedMode(this.sid(agent)) === 'research')
       const created = state.turn
       if (created !== null && created.chapters.length === 0 && !phaticMessage(claimed)
         && (plansAtAll(created.activation.mode) || created.classifyPending)) {

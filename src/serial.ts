@@ -13,6 +13,7 @@ import { StreamObserver } from './observer.ts'
 import { deepFreeze, internalControl, tail, textOf } from './util.ts'
 import type { Tracer } from './trace.ts'
 import { M1_STATIC_SECTION, articleNumberingBrief } from './prompts.ts'
+import { researchActive } from './switch.ts'
 
 type Log = (message: string, ...args: unknown[]) => void
 
@@ -46,6 +47,7 @@ export class SerialOrchestrator {
     const off = this.ctx.on('agent/pre-step', async (payload: any, next: () => Promise<any>) => {
       const decision = await next()
       if (decision.kind === 'reject') return decision
+      if (!researchActive(String(payload.agent.id ?? ''), this.config)) return decision
       const current = this.outlines.get(payload.agent)
       if (current !== undefined && current.turn === payload.turn) {
         if (current.numbering === undefined || !Array.isArray(decision.messages)) return decision
@@ -79,8 +81,10 @@ export class SerialOrchestrator {
   }
 
   /** Serial mode also keeps all changing outline text below the cached prefix. */
-  sectionText(_agent: any): string {
-    return this.config.enabled ? M1_STATIC_SECTION : ''
+  sectionText(agent: any): string {
+    return this.config.enabled && researchActive(String(agent?.id ?? ''), this.config)
+      ? M1_STATIC_SECTION
+      : ''
   }
 
   /**

@@ -24,6 +24,118 @@ const on = new Set<string>()
 const armed = new Map<string, number>()
 
 /**
+ * Three-state per-session mode: off, research (the existing BreaSeek flow), or
+ * dev (the coding-mode flow). `on` remains the research gate the existing
+ * orchestrator reads, so selecting dev clears it immediately.
+ */
+export type SessionMode = 'off' | 'research' | 'dev'
+
+/** Explicit selections. Sessions with no entry fall back to legacy `on` or alwaysOn. */
+const modes = new Map<string, SessionMode>()
+
+/** A mode change event, used by the dev controller to cancel future work. */
+export interface ModeChange {
+  sessionId: string
+  mode: SessionMode
+  previous: SessionMode | undefined
+}
+
+const modeListeners = new Set<(change: ModeChange) => void>()
+
+/**
+ * Observe mode changes so the dev controller can cancel future dispatch the
+ * moment a session leaves dev mode. Does not fire for legacy switch mutations,
+ * which only select research or off through `requestFor`.
+ * @param listener - receives the new mode and the previous selection.
+ * @returns the unsubscriber.
+ */
+export function subscribeModes(listener: (change: ModeChange) => void): () => void {
+  modeListeners.add(listener)
+  return () => {
+    modeListeners.delete(listener)
+  }
+}
+
+/** Notify mode observers; a failing listener must not break the switch. */
+function notifyModes(change: ModeChange): void {
+  for (const listener of modeListeners) {
+    try {
+      listener(change)
+    } catch {
+      /* a listener must not be able to break the user's mode */
+    }
+  }
+}
+
+/**
+ * The user's explicit mode for a session, or undefined when they never chose.
+ * A session restored from the legacy switch table counts as explicit research.
+ * @param sessionId - session identity.
+ * @returns the selection, or undefined when absent.
+ */
+export function selectedMode(sessionId: string): SessionMode | undefined {
+  const stored = modes.get(sessionId)
+  if (stored !== undefined) return stored
+  return on.has(sessionId) ? 'research' : undefined
+}
+
+/**
+ * Select one session's mode. Research keeps the legacy switch on; off and dev
+ * clear it and drop any armed turn so a running research flow cannot continue.
+ * @param sessionId - session identity.
+ * @param mode - requested mode.
+ * @returns the selected mode.
+ */
+export function selectMode(sessionId: string, mode: SessionMode): SessionMode {
+  if (mode !== 'off' && mode !== 'research' && mode !== 'dev') {
+    throw new Error('invalid session mode: ' + String(mode))
+  }
+  const previous = selectedMode(sessionId)
+  modes.set(sessionId, mode)
+  if (mode === 'research') on.add(sessionId)
+  else {
+    on.delete(sessionId)
+    armed.delete(sessionId)
+  }
+  notifyModes({ sessionId, mode, previous })
+  notify()
+  return mode
+}
+
+/**
+ * Resolve the mode that applies to a session under the current configuration.
+ * `config.mode = off` and a disabled plugin win; an explicit selection wins
+ * over alwaysOn; alwaysOn is only the research-only fallback for sessions
+ * that never chose. Dev therefore requires an explicit selection.
+ * @param sessionId - session identity.
+ * @param config - validated plugin configuration.
+ * @returns the effective mode.
+ */
+export function effectiveMode(
+  sessionId: string,
+  config: { enabled?: boolean; mode?: string; alwaysOn?: boolean },
+): SessionMode {
+  if (config.enabled === false) return 'off'
+  if (config.mode === 'off') return 'off'
+  const selected = selectedMode(sessionId)
+  if (selected !== undefined) return selected
+  return config.alwaysOn === true ? 'research' : 'off'
+}
+
+/**
+ * Whether the existing research workflow owns this session.
+ * @param sessionId - session identity.
+ * @param config - validated plugin configuration.
+ * @returns true only for research mode.
+ */
+export function researchActive(
+  sessionId: string,
+  config: { enabled?: boolean; mode?: string; alwaysOn?: boolean },
+): boolean {
+  return effectiveMode(sessionId, config) === 'research'
+}
+
+/**
  * Whether the user has switched COG-1 on for a session.
  * @param sessionId - session identity.
  * @returns the switch value.
@@ -39,12 +151,7 @@ export function isOn(sessionId: string): boolean {
  * @returns the value now in force.
  */
 export function requestFor(sessionId: string, value: boolean): boolean {
-  if (value) on.add(sessionId)
-  else {
-    on.delete(sessionId)
-    armed.delete(sessionId)
-  }
-  notify()
+  selectMode(sessionId, value ? 'research' : 'off')
   return value
 }
 
@@ -85,9 +192,10 @@ export function releaseTurn(sessionId: string, turn: number): void {
  * @param sessionId - session identity.
  * @returns the switch value and the turn currently orchestrated, if any.
  */
-export function describe(sessionId: string): { on: boolean; armedTurn: number | null } {
+export function describe(sessionId: string): { on: boolean; mode: SessionMode; armedTurn: number | null } {
   return {
     on: isOn(sessionId),
+    mode: selectedMode(sessionId) ?? 'off',
     armedTurn: armed.get(sessionId) ?? null,
   }
 }
@@ -98,6 +206,7 @@ export function describe(sessionId: string): { on: boolean; armedTurn: number | 
 export function reset(): void {
   on.clear()
   armed.clear()
+  modes.clear()
 }
 
 /**
@@ -106,6 +215,20 @@ export function reset(): void {
  */
 export function snapshot(): string[] {
   return [...on]
+}
+
+/**
+ * The mode table as persistable data: every explicit selection, including off
+ * and dev, plus legacy on sessions treated as research. Stored in the existing
+ * `switch` table as `{on, mode}` rows so no schema or storage migration is
+ * needed.
+ * @returns rows safe to `putRecord`.
+ */
+export function snapshotModes(): Record<string, SessionMode> {
+  const result: Record<string, SessionMode> = {}
+  for (const id of on) result[id] = 'research'
+  for (const [id, mode] of modes) result[id] = mode
+  return result
 }
 
 /**
@@ -120,8 +243,43 @@ export function snapshot(): string[] {
 export function hydrate(values: readonly string[]): void {
   on.clear()
   armed.clear()
+  modes.clear()
   for (const value of values) {
     if (typeof value === 'string' && value !== '') on.add(value)
+  }
+}
+
+/**
+ * Adopt persisted mode rows at activation. Rows live in the same `switch`
+ * table so old data and storage migrations are untouched: `{on:true}` from an
+ * earlier build is research, `{on:true,mode:'research'}` is research, and
+ * `{on:false,mode:'off'|'dev'}` records an explicit off/dev choice. Call after
+ * `hydrate(Object.keys(table))`, which initially treats every key as on.
+ * @param table - rows read back from storage.
+ */
+export function hydrateModes(table: unknown): void {
+  if (table === null || typeof table !== 'object') return
+  modes.clear()
+  const seen = new Set<string>()
+  for (const [id, row] of Object.entries(table as Record<string, unknown>)) {
+    if (typeof id !== 'string' || id === '' || row === null || typeof row !== 'object') continue
+    const candidate = row as { mode?: unknown; on?: unknown }
+    let mode: SessionMode | undefined
+    if (candidate.mode === 'off' || candidate.mode === 'research' || candidate.mode === 'dev') mode = candidate.mode
+    else if (candidate.on === true) mode = 'research'
+    else if (candidate.on === false) mode = 'off'
+    if (mode === undefined) continue
+    seen.add(id)
+    modes.set(id, mode)
+    if (mode === 'research') on.add(id)
+    else {
+      on.delete(id)
+      armed.delete(id)
+    }
+  }
+  // Drop rows hydrate() marked on but hydrateModes() could not interpret.
+  for (const id of [...on]) {
+    if (!seen.has(id)) on.delete(id)
   }
 }
 
@@ -348,8 +506,8 @@ export function forgetSessionSettings(sessionId: string): void {
   if (settings.delete(sessionId)) notifySettings()
 }
 
-/** Receives the switch state after every change. */
-export type SwitchListener = (value: { on: string[] }) => void
+/** Receives the switch and mode state after every change. */
+export type SwitchListener = (value: { on: string[]; modes: Record<string, SessionMode> }) => void
 
 const listeners = new Set<SwitchListener>()
 
@@ -367,7 +525,7 @@ export function subscribe(listener: SwitchListener): () => void {
 
 /** Notify observers; a persistence failure must never break the switch. */
 function notify(): void {
-  const value = { on: snapshot() }
+  const value = { on: snapshot(), modes: snapshotModes() }
   for (const listener of listeners) {
     try {
       listener(value)

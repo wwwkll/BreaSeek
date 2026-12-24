@@ -1,5 +1,0 @@
-{"variant":"none","agentBound":true,"ts":1795795579079,"kind":"cog/section","sessionId":"session-0c59cc38-68a7-426e-a00a-6aaa52327724"}
-{"turn":1,"step":1,"provider":"opencode-go","model":"deepseek-v4.1-flash","reasoningEffort":"off","ts":1795795579130,"kind":"step/model","sessionId":"session-0c59cc38-68a7-426e-a00a-6aaa52327724"}
-{"turn":1,"step":1,"activeChapter":null,"sectionPresent":true,"sectionChars":0,"sectionHash":"811c9dc5","sectionChapter":null,"sectionHasObjective":false,"sectionHasCompletion":false,"sectionAgeMs":49,"sectionMissing":false,"ts":1795795579131,"kind":"cog/inject-check","sessionId":"session-0c59cc38-68a7-426e-a00a-6aaa52327724"}
-{"attempt":"session-0c59cc38-68a7-426e-a00a-6aaa52327724:1","inputTokens":13102,"outputTokens":1938,"cacheReadTokens":null,"ts":1795795601560,"kind":"m1/usage","sessionId":"session-0c59cc38-68a7-426e-a00a-6aaa52327724"}
-{"turn":1,"ts":1795795601561,"kind":"turn/stopping","sessionId":"session-0c59cc38-68a7-426e-a00a-6aaa52327724"}

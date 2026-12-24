@@ -1,18 +1,21 @@
 /**
- * BreaSeek Client half: the orchestration switch in the composer tool row.
+ * BreaSeek Client half: the per-session mode selector in the composer tool row.
  *
- * The user owns this switch. Turning it on keeps BreaSeek active for every
- * following turn of this session until the user turns it off; nothing turns it
- * off automatically, because a switch that stops working on its own is
- * indistinguishable from a bug.
+ * The user owns one of three modes per session: off, research (existing
+ * BreaSeek orchestration), or dev (the coding-mode workflow). A selection takes
+ * effect on the next turn; a switch out of dev cancels future dev work on the
+ * Host immediately. Nothing changes mode automatically.
  *
- * The button cannot read the Host truth: the session `command()` face reports
- * only whether a command matched. So the click is the intent, the command is the
- * transmission, and a rejected command rolls the label back with a visible
- * error. `/cog1 status` remains the authoritative readout.
+ * The Client cannot read Host truth: the session `command()` face reports only
+ * whether a command matched. A click records the local request, sends
+ * `/cog1 mode …`, and a rejected command rolls the selection back with a
+ * visible error. The Host reply in the transcript is authoritative.
  *
- * A short `running` pulse is shown so a long orchestrated turn is visibly
- * different from an idle one, but it never changes the switch value.
+ * In dev mode the tool row always shows “继续”, even when no task is resumable:
+ * the click is a request through `/cog1 continue`, and the Host returns the
+ * reason if it cannot resume. The settings gear and panel appear only in
+ * research mode and open only by click. A short `running` dot never changes the
+ * selected mode.
  */
 window.__ModuleLoader__.load({
   id: '@local/cog-1',
@@ -610,7 +613,7 @@ window.__ModuleLoader__.load({
           fontSize: '11px',
         },
       },
-      h('div', null, '开关 ', props.switchOn ? '开' : '关', ' · 运行 ', props.running ? '中' : '否'),
+      h('div', null, '模式 ', props.switchOn ? '研究模式' : '未在研究模式', ' · 运行 ', props.running ? '中' : '否'),
       h('details', null,
         h('summary', { style: { cursor: 'pointer', opacity: 0.75 } }, '诊断信息'),
         h('div', {
@@ -622,37 +625,95 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The switch row: the user-owned Toggle plus a gear that pins the
-     * settings panel. Hover or keyboard focus previews, moving into the panel
-     * keeps it open, the gear pins, Esc or outside click closes. The panel
-     * writes through the same command runner as the switch and never polls.
+     * The tool row: three-state selector, dev-only Continue button, and the
+     * research-only gear that pins the settings panel. The panel opens only by
+     * click; Esc or an outside click closes it. Writes travel through the same
+     * command runner as the mode selector and never poll the Host.
      */
     function ToggleWithPanel(props) {
       const sessionId = props.sessionId
+      const MODES = [
+        { value: 'off', label: '关闭' },
+        { value: 'research', label: '研究模式' },
+        { value: 'dev', label: '开发模式' },
+      ]
+      const modeKey = 'cog1:mode:' + String(sessionId || '')
+      const legacyKey = 'cog1:switch:' + String(sessionId || '')
+      // The Client cannot read Host state. localStorage is only the last local
+      // request; the Host persists and owns the real selection.
+      const readLocal = React.useCallback(() => {
+        try {
+          const stored = window.localStorage.getItem(modeKey)
+          if (stored === 'off' || stored === 'research' || stored === 'dev') return stored
+          return window.localStorage.getItem(legacyKey) === 'on' ? 'research' : 'off'
+        } catch { return 'off' }
+      }, [modeKey, legacyKey])
+      const [mode, setMode] = React.useState(readLocal)
       const [pinned, setPinned] = React.useState(false)
-      const [hovering, setHovering] = React.useState(false)
       const [refreshedAt, setRefreshedAt] = React.useState('')
+      const [error, setError] = React.useState('')
+      const [continueError, setContinueError] = React.useState('')
+      const [continueSent, setContinueSent] = React.useState(false)
       const wrapRef = React.useRef(null)
-      const open = pinned || hovering
+      const open = mode === 'research' && pinned
       const running = typeof props.useSession === 'function'
         ? props.useSession((snapshot) => Boolean(snapshot && snapshot.running))
         : false
-      const [switchOn, setSwitchOn] = React.useState(() => {
-        try {
-          return window.localStorage.getItem('cog1:switch:' + String(sessionId || '')) === 'on'
-        } catch { return false }
-      })
 
       const refreshLocal = React.useCallback(() => {
-        // Dual-window conflicts refresh first: re-read the local mirror. The
-        // Host truth stays unconfirmed, so nothing here claims success.
-        try {
-          setSwitchOn(window.localStorage.getItem('cog1:switch:' + String(sessionId || '')) === 'on')
-        } catch { /* storage unavailable: keep the last known value */ }
         const now = new Date()
         const pad = (value) => String(value).padStart(2, '0')
         setRefreshedAt(pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds()))
-      }, [sessionId])
+      }, [])
+
+      // A remembered non-off choice is re-asserted once per mount, like the
+      // legacy switch: the Host is authoritative, but a restart that lost its
+      // state should not silently drop the user's last selection. This is a
+      // request, never a read-back.
+      const synced = React.useRef(false)
+      React.useEffect(() => {
+        if (synced.current) return
+        synced.current = true
+        const remembered = readLocal()
+        if (remembered === 'off') return
+        Promise.resolve(props.runCommand(sessionId, '/cog1 mode ' + remembered)).then(() => {
+          try { window.localStorage.removeItem(legacyKey) } catch { /* storage unavailable */ }
+        }).catch((failure) => {
+          setError(String((failure && failure.message) || failure || 'failed'))
+        })
+      }, [props, sessionId, readLocal, legacyKey])
+
+      const chooseMode = React.useCallback((next) => {
+        if (next === mode) return
+        const previous = mode
+        setMode(next)
+        setError('')
+        setContinueError('')
+        setContinueSent(false)
+        setPinned(false)
+        Promise.resolve(props.runCommand(sessionId, '/cog1 mode ' + next)).then(() => {
+          try {
+            if (next === 'off') window.localStorage.removeItem(modeKey)
+            else window.localStorage.setItem(modeKey, next)
+            window.localStorage.removeItem(legacyKey)
+          } catch { /* storage unavailable: the Host state is still correct */ }
+        }).catch((failure) => {
+          setMode(previous)
+          setError(String((failure && failure.message) || failure || 'failed'))
+        })
+      }, [mode, props, sessionId, modeKey, legacyKey])
+
+      const requestContinue = React.useCallback(() => {
+        setContinueError('')
+        setContinueSent(false)
+        Promise.resolve(props.runCommand(sessionId, '/cog1 continue')).then(() => {
+          // A matched command is only a request. The Host validates and its
+          // reply (including any rejection reason) is what the transcript shows.
+          setContinueSent(true)
+        }).catch((failure) => {
+          setContinueError(String((failure && failure.message) || failure || 'failed'))
+        })
+      }, [props, sessionId])
 
       // Esc closes without bubbling: the composer Esc-Esc stop sequence must
       // never fire because a settings panel was open.
@@ -663,7 +724,6 @@ window.__ModuleLoader__.load({
             event.preventDefault()
             event.stopPropagation()
             setPinned(false)
-            setHovering(false)
           }
         }
         window.addEventListener('keydown', onKey, true)
@@ -677,21 +737,82 @@ window.__ModuleLoader__.load({
           const root = wrapRef.current
           if (root && typeof root.contains === 'function' && !root.contains(event.target)) {
             setPinned(false)
-            setHovering(false)
           }
         }
         document.addEventListener('mousedown', onOutside)
         return () => { document.removeEventListener('mousedown', onOutside) }
-      }, [open ])
+      }, [open])
 
+      const accent = 'var(--dsw-alias-brand-primary, #4b7bec)'
+      const border = 'var(--dsw-alias-border-l2, rgba(127,127,127,0.35))'
       return h('span', {
         ref: wrapRef,
-        onMouseEnter: () => { refreshLocal(); setHovering(true) },
-        onMouseLeave: () => { setHovering(false) },
         style: { position: 'relative', display: 'inline-flex', alignItems: 'center' },
       },
-      h(Toggle, { ...props, runCommand: props.runCommand }),
-      h('button', {
+      h('div', {
+        role: 'group',
+        'aria-label': 'BreaSeek 模式',
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '2px',
+          height: '24px',
+          padding: '2px',
+          marginRight: '4px',
+          borderRadius: '999px',
+          border: '1px solid ' + border,
+        },
+      },
+      MODES.map((item) => {
+        const active = mode === item.value
+        return h('button', {
+          key: item.value,
+          type: 'button',
+          'aria-pressed': active ? 'true' : 'false',
+          title: 'BreaSeek ' + item.label + '（下一回合生效）',
+          onClick: () => chooseMode(item.value),
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            height: '18px',
+            padding: '0 7px',
+            borderRadius: '999px',
+            border: 'none',
+            background: active ? 'color-mix(in srgb, ' + accent + ' 18%, transparent)' : 'transparent',
+            color: active ? accent : 'inherit',
+            font: 'inherit',
+            fontSize: '12px',
+            lineHeight: '1',
+            cursor: 'pointer',
+          },
+        }, item.label)
+      }),
+      running && h('span', {
+        'aria-label': 'BreaSeek 运行中',
+        title: 'BreaSeek 运行中',
+        style: { width: '6px', height: '6px', margin: '0 4px 0 2px', borderRadius: '50%', background: accent },
+      })),
+      mode === 'dev' && h('button', {
+        type: 'button',
+        onClick: requestContinue,
+        title: '请求继续当前研发任务；不可恢复时宿主会返回原因，结果以会话记录为准',
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          height: '24px',
+          padding: '0 8px',
+          marginRight: '4px',
+          borderRadius: '999px',
+          border: '1px solid ' + border,
+          background: 'transparent',
+          color: 'inherit',
+          font: 'inherit',
+          fontSize: '12px',
+          lineHeight: '1',
+          cursor: 'pointer',
+        },
+      }, '继续'),
+      mode === 'research' && h('button', {
         type: 'button',
         'aria-label': 'BreaSeek 设置',
         'aria-expanded': open ? 'true' : 'false',
@@ -701,7 +822,6 @@ window.__ModuleLoader__.load({
           refreshLocal()
           setPinned((value) => !value)
         },
-        onFocus: () => { refreshLocal(); setHovering(true) },
         style: {
           display: 'inline-flex',
           alignItems: 'center',
@@ -710,8 +830,8 @@ window.__ModuleLoader__.load({
           width: '24px',
           marginLeft: '2px',
           borderRadius: '999px',
-          border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35))',
-          background: open ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #4b7bec) 16%, transparent)' : 'transparent',
+          border: '1px solid ' + border,
+          background: open ? 'color-mix(in srgb, ' + accent + ' 16%, transparent)' : 'transparent',
           color: 'inherit',
           fontSize: '12px',
           cursor: 'pointer',
@@ -720,104 +840,27 @@ window.__ModuleLoader__.load({
       }, '⚙'),
       open && h(SettingsPanel, {
         sessionId,
-        switchOn,
+        switchOn: mode === 'research',
         running,
         refreshedAt: refreshedAt === '' ? '—' : refreshedAt,
         runCommand: props.runCommand,
-      }))
-    }
-
-    function Toggle(props) {
-      const sessionId = props.sessionId
-      const storageKey = 'cog1:switch:' + String(sessionId || '')
-      const [on, setOn] = React.useState(false)
-      const [error, setError] = React.useState('')
-      const running = typeof props.useSession === 'function'
-        ? props.useSession((snapshot) => Boolean(snapshot && snapshot.running))
-        : false
-
-      // The Host is the authority, but the client cannot read it: `command()`
-      // reports only whether a command matched, never its reply. So the click
-      // records the intent locally and the intent is re-asserted once per mount
-      // (after a Host restart the Host switch is fresh while localStorage still
-      // remembers "on"). `/cog1 on` is idempotent. The guard matters: every
-      // command becomes a visible transcript row, so a re-run effect would print
-      // an endless `cog1` log instead of one line.
-      const synced = React.useRef(false)
-      React.useEffect(() => {
-        if (synced.current) return
-        synced.current = true
-        let remembered = ''
-        try { remembered = window.localStorage.getItem(storageKey) || '' } catch { remembered = '' }
-        if (remembered !== 'on') return
-        setOn(true)
-        Promise.resolve(props.runCommand(sessionId, '/cog1 on')).catch((failure) => {
-          // The remembered intent is the user's decision, so a failed re-assert
-          // reports the failure but never erases it: clearing it would turn
-          // "the command failed once" into "the switch quietly turned itself
-          // off", which is the exact behaviour this plugin must not have.
-          setError(String((failure && failure.message) || failure || 'failed'))
-        })
-      }, [props, sessionId, storageKey])
-
-      const flip = React.useCallback(() => {        const next = !on
-        setOn(next)
-        setError('')
-        const line = next ? '/cog1 on' : '/cog1 off'
-        props.runCommand(sessionId, line).then(() => {
-          try {
-            if (next) window.localStorage.setItem(storageKey, 'on')
-            else window.localStorage.removeItem(storageKey)
-          } catch { /* storage unavailable: the Host state is still correct */ }
-        }).catch((failure) => {
-          setOn(!next)
-          setError(String((failure && failure.message) || failure || 'failed'))
-        })
-      }, [on, props, sessionId, storageKey])
-
-      const accent = 'var(--dsw-alias-brand-primary, #4b7bec)'
-      const border = 'var(--dsw-alias-border-l2, rgba(127,127,127,0.35))'
-      const failed = error !== ''
-      const label = failed ? 'BreaSeek 出错' : on ? (running ? 'BreaSeek 运行中' : 'BreaSeek 开') : 'BreaSeek 关'
-      return h('button', {
-        type: 'button',
-        role: 'switch',
-        'aria-checked': on ? 'true' : 'false',
-        'aria-label': failed
-          ? `BreaSeek 开关出错：${error}`
-          : 'BreaSeek 认知编排开关：开启后本会话持续走插件，直到你手动关闭',
-        onClick: flip,
+      }),
+      (error !== '' || continueError !== '') && h('span', {
+        role: 'alert',
+        title: error || continueError,
         style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '4px',
-          height: '24px',
-          padding: '0 8px',
-          marginRight: '4px',
-          borderRadius: '999px',
-          border: `1px solid ${failed ? 'var(--dsw-alias-state-error-primary, #d9534f)' : on ? accent : border}`,
-          background: on ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #4b7bec) 16%, transparent)' : 'transparent',
-          color: failed ? 'var(--dsw-alias-state-error-primary, #d9534f)' : on ? accent : 'inherit',
-          font: 'inherit',
-          fontSize: '12px',
-          lineHeight: '1',
-          cursor: 'pointer',
+          marginLeft: '2px',
+          fontSize: '11px',
+          color: 'var(--dsw-alias-state-error-primary, #d9534f)',
+          maxWidth: '26ch',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
         },
-      }, h('span', {
-        'aria-hidden': true,
-        style: {
-          width: '6px',
-          height: '6px',
-          borderRadius: '50%',
-          background: failed ? 'var(--dsw-alias-state-error-primary, #d9534f)' : on ? 'currentColor' : 'var(--dsw-alias-border-l2, rgba(127,127,127,0.5))',
-        },
-      }), label, failed && error !== ''
-        // A failure that only lives in a tooltip is invisible in practice, and
-        // the Client has no log the Host can read: print the reason here.
-        ? h('span', {
-          style: { marginLeft: '2px', fontSize: '11px', opacity: 0.85, maxWidth: '22ch', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-        }, String(error).slice(0, 80))
-        : null)
+      }, String(error || continueError).slice(0, 80)),
+      mode === 'dev' && continueSent && continueError === '' && h('span', {
+        style: { fontSize: '11px', opacity: 0.7 },
+      }, '已请求继续'))
     }
 
     return {
@@ -830,7 +873,7 @@ window.__ModuleLoader__.load({
         const report = {
           bundled: true, applied: false, sessions: false, injected: false, registered: false,
           toolView: false, chartEvents: false, chartNode: false, error: '', chartError: '',
-          settingsPanel: false, panelComms: '',
+          modeSelector: false, continueButton: false, settingsPanel: false, panelComms: '',
         }
         try { window.__COG1__ = report } catch { /* no window: nothing to report to */ }
 
@@ -871,8 +914,10 @@ window.__ModuleLoader__.load({
         // never polls: writes land in the transcript, read-back stays unavailable.
         const runCommand = (sessionId, line) => makeRunner(resolveSessions())(sessionId, line)
         const ToggleWithRunner = (slotProps) => h(ToggleWithPanel, { ...slotProps, runCommand })
+        report.modeSelector = true
+        report.continueButton = true
         report.settingsPanel = true
-        report.panelComms = 'command-write: settings write through /cog1 set|reset, read-back unconfirmed, no slash polling'
+        report.panelComms = 'mode selector + Continue write through /cog1 mode|continue; settings write through /cog1 set|reset; read-back unconfirmed, no slash polling'
 
         let dispose = null
         let disposeToolView = null
