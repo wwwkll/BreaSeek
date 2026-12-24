@@ -38,6 +38,7 @@ docs/
     ├── CODING-RESEARCH-HANDOFF-2026-12-24.md 完整研究与实验交接记录
     ├── CODING-BASELINE-V1.md                 G0 基线测试、既有失败与复现命令
     ├── CODING-PROBES-V1.md                   G0 宿主 API 探针：命令、续写、事件、存储、SQLite
+    ├── CODING-ACCEPTANCE-V1.md               G7 验收状态、真实宿主清单、未实现与风险（当前未执行）
     ├── coding-mode-v1.sql                    研发模式 V1 的 SQLite 设计
     ├── coding-mode-v1.check.mjs              数据库设计离线检查（16 项）
     ├── coding-prompts-v1.mjs                 提示词装配设计样例
@@ -56,7 +57,7 @@ docs/
 | `03-验收与测试` | 验收报告、一致性自查、诊断、测试基线 | 需要证明“做到了什么程度、证据边界在哪” |
 | `04-迭代记录` | 逐轮迭代报告、事故复盘、回归对照 | 只增不改；新结论写新文件 |
 | `05-迭代总结` | 当前有效结论、已废弃结论、限制 | 结论变化时更新 |
-| `06-研发模式V1` | 研发模式的设计、提示词、上下文、资料读取、复核、研究交接及离线样例 | 尚未接入运行时；改设计时先对齐主设计 |
+| `06-研发模式V1` | 研发模式的设计、提示词、上下文、资料读取、复核、研究交接、验收清单及离线样例 | 设计定稿；G0–G6 部分实现（假宿主验证），G7 未验收 |
 
 ## 各文档
 
@@ -71,14 +72,15 @@ docs/
 | [03-验收与测试/CONFORMANCE.md](03-验收与测试/CONFORMANCE.md) | 主规格 §0–§18 与运行时修正的逐项对照自查 | 现行（对照用） |
 | [03-验收与测试/TEST-REPORT.md](03-验收与测试/TEST-REPORT.md) | v01 三层测试数量与历史基线 | 冻结历史 |
 | [03-验收与测试/DIAGNOSIS-V2.md](03-验收与测试/DIAGNOSIS-V2.md) | V2.0 前置诊断：控制面缺失、M2 失明、质量问题来源、升级路径 | 历史诊断 |
-| [06-研发模式V1/CODING-MODE-V1.md](06-研发模式V1/CODING-MODE-V1.md) | 研发模式 V1 方案定稿与技术设计：边界、项目识别、流程、协议、并发、开发顺序、验收 | 设计定稿，未接入 |
-| [06-研发模式V1/CODING-PROMPTS-V1.md](06-研发模式V1/CODING-PROMPTS-V1.md) | 33 段 M1/M2 分阶段提示词原文与事件组合表（16 个 M1 + 17 个 M2） | 设计样本 |
+| [06-研发模式V1/CODING-MODE-V1.md](06-研发模式V1/CODING-MODE-V1.md) | 研发模式 V1 方案定稿与技术设计：边界、项目识别、流程、协议、并发、开发顺序、验收 | 设计定稿；G0–G6 核心已实现（假宿主），G7 未验收 |
+| [06-研发模式V1/CODING-PROMPTS-V1.md](06-研发模式V1/CODING-PROMPTS-V1.md) | 33 段 M1/M2 分阶段提示词原文与事件组合表（16 个 M1 + 17 个 M2） | 设计样本；运行时副本已逐字对齐 |
 | [06-研发模式V1/CODING-CONTEXT-V1.md](06-研发模式V1/CODING-CONTEXT-V1.md) | M2 上下文维护、思考策略、时间预算、恢复与降级 | 设计定稿 |
-| [06-研发模式V1/CODING-MATERIALS-V1.md](06-研发模式V1/CODING-MATERIALS-V1.md) | M2 可读范围（知识/附件/链接/文件/目录）、补读协议、失败降级 | 设计定稿 |
+| [06-研发模式V1/CODING-MATERIALS-V1.md](06-研发模式V1/CODING-MATERIALS-V1.md) | M2 可读范围（知识/附件/链接/文件/目录）、补读协议、失败降级 | 设计定稿；v3.38 仅显式文件部分接入 |
 | [06-研发模式V1/CODING-REVIEW-V1.md](06-研发模式V1/CODING-REVIEW-V1.md) | 需求复核、DSH 能力复用依据、12 项缺口补充要求、接入验证边界 | 复核基准 |
 | [06-研发模式V1/CODING-RESEARCH-HANDOFF-2026-12-24.md](06-研发模式V1/CODING-RESEARCH-HANDOFF-2026-12-24.md) | 研究过程、实验数据、已确认结论与交接信息 | 只读参考 |
 | [06-研发模式V1/CODING-BASELINE-V1.md](06-研发模式V1/CODING-BASELINE-V1.md) | G0 基线：四套测试与两套设计检查的实测结果、33 项既有失败及复现命令 | 冻结基线（2026-12-24，非全绿） |
 | [06-研发模式V1/CODING-PROBES-V1.md](06-研发模式V1/CODING-PROBES-V1.md) | G0 宿主 API 探针：命令与 followup、steer/取消、systemPrompt、工具事件配对、存储升版、node:sqlite、客户端回读 | 实测报告，含未验证项 |
+| [06-研发模式V1/CODING-ACCEPTANCE-V1.md](06-研发模式V1/CODING-ACCEPTANCE-V1.md) | G7 验收状态、已有确定性证据、真实宿主验收清单、未实现与风险 | 当前未执行（G7 待验收） |
 | [06-研发模式V1/coding-mode-v1.sql](06-研发模式V1/coding-mode-v1.sql) | 数据表、关联、版本控制、知识有效性查询 | 设计样本 |
 | [06-研发模式V1/coding-mode-v1.check.mjs](06-研发模式V1/coding-mode-v1.check.mjs) | SQLite 设计检查（16 项） | 可重复执行 |
 | [06-研发模式V1/coding-prompts-v1.mjs](06-研发模式V1/coding-prompts-v1.mjs) | 提示词装配与回复校验样例 | 可重复执行 |
@@ -95,7 +97,7 @@ node docs/06-研发模式V1/coding-prompts-v1.check.mjs   # 24 项：提示词�
 
 两套检查只用合成数据与内存数据库，不启动 DSH、不调用真实模型；真实宿主能力和提速效果仍需实测。
 
-阅读顺序：`CODING-MODE-V1.md` → `CODING-REVIEW-V1.md` → `CODING-PROMPTS-V1.md` → `CODING-CONTEXT-V1.md` → `CODING-MATERIALS-V1.md`；基线结果与既有失败见 `CODING-BASELINE-V1.md`，宿主能力与未验证项见 `CODING-PROBES-V1.md`；需要研究证据时回看 `CODING-RESEARCH-HANDOFF-2026-12-24.md`。
+阅读顺序：`CODING-MODE-V1.md` → `CODING-REVIEW-V1.md` → `CODING-PROMPTS-V1.md` → `CODING-CONTEXT-V1.md` → `CODING-MATERIALS-V1.md`；基线结果与既有失败见 `CODING-BASELINE-V1.md`，宿主能力与未验证项见 `CODING-PROBES-V1.md`，当前验收状态与 G7 清单见 `CODING-ACCEPTANCE-V1.md`；需要研究证据时回看 `CODING-RESEARCH-HANDOFF-2026-12-24.md`。
 
 ## 维护约定
 

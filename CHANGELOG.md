@@ -229,7 +229,7 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 - **宿主代读**：`src/dev/material-host.ts` 复用宿主公开的 `tools.resolve` / `tools.schemas` / `tools.execute` 路径（按 `callId` 配对，不直接调用工具定义、不直接读盘），运行时检查 `read` schema 的路径参数；未获授权、schema 不支持、无文本或失败都返回未读原因，不绕过权限。
 - **材料窗口与补读**：`collectFileMaterials` 把文件切为有行号标签的块、记录内容版本，长文件取前 3 块作为初始原文、其余保留未读索引；`planWithMaterials` 在首步/复核中发放材料窗口，允许一次合法的 `need_materials` 批量补读并在同一决策截止时间内重试；已读块在任务内记住，后续决策预取不重复取数。读失败的文件保留为 required 未完成文档，M2 只能继续调查或 `needs_user`，不能据此派发实现；M1 收到 `M1.DOCUMENT` 或按协议收到 `materials` 阻塞提示。程序化材料读取会复用宿主 `tools/*` 管道，控制器按 `cog1-material-` 调用前缀过滤，避免把代读误计为 M1 证据（假宿主测试覆盖）。
 - **验证（确定性）**：新增 `dev-material-runtime` 9 项（路径提取、分块、失败/截断文档、注入读取、窗口预算、宿主 `read` 适配失败路径）；`dev-controller` 18 项（新增显式文件 `need_materials` 一次批量、M1 收到文档、不可读文件阻止实现并回退）；合计 `dev-*` **132 项通过**。既有 `offline` 15 / `sim` 14 / `classify` 4 失败与基线一致；设计检查 16/16、24/24 通过。
-- **证据边界**：材料路径只做了假宿主/注入 reader 测试；**真实宿主 `ctx.tools.execute` 的 `read` schema、`tools/*` 事件是否会把程序化代读误计为 M1 证据、真实附件/目录/URL 与真实模型 `need_materials` 行为都未验证**。仅支持显式文件，未实现附件、目录、URL、知识目录与 M2 资料去重/版本变化处理。Continue 恢复路径尚未接入材料快照。G7 真实宿主验收仍未完成；本轮未再尝试自动化启动桌面实例。
+- **证据边界**：材料路径只做了假宿主/注入 reader 测试；**真实宿主 `ctx.tools.execute` 的 `read` schema、`tools/*` 事件是否会把程序化代读误计为 M1 证据、真实附件/目录/URL 与真实模型 `need_materials` 行为都未验证**。仅支持显式文件，未实现附件、目录、URL、知识目录与 M2 资料去重/版本变化处理。Continue 恢复路径尚未接入材料快照。G7 真实宿主验收仍未完成；本轮未再尝试自动化启动桌面实例。当前证据边界、真实宿主验收清单与未实现项见 `docs/06-研发模式V1/CODING-ACCEPTANCE-V1.md`。
 
 ---
 
