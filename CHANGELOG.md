@@ -244,6 +244,20 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 
 ---
 
+## v3.40（G7 首次真实宿主尝试：npm CLI headless + 真实模型；发现并修两处真实路由问题）
+
+**用临时 `DSH_HOME` 启动随包 npm CLI 的 headless profile（不是桌面 GUI），真实加载插件并调用 DeepSeek 模型；G7 仍未通过，但拿到了真实宿主证据**（2026-12-24）
+
+- **真实 CLI 宿主跑通的部分**：临时 profile 仅含 `dsh-base`、`dsh-headless`、`@local/cog-1`；真实插件 `apply()` 成功，研究模式（`alwaysOn`）首轮输出带 `【开篇硬约束 · COG-1】`，会话记录出现 COG-1 注入，说明插件在真实 Cordis 宿主里可加载、可注入、可调真实模型。
+- **真实编码模式发现 1：M2 路由缺失**。headless 首轮 `agent.model.current()` 返回 `{}`，`DevController.callM2` 只读该对象，导致 `no M2 model route available`、每个开发任务直接回退 M1 后取消。已改为与 `Orchestrator.route` 一致地回退 `agent.options?.provider/model`；新增控制器测试。
+- **真实编码模式发现 2：DeepSeek 不支持 `reasoningEffort: low`**。`deepseek-v4-flash` 明确报 `UNSUPPORTED_REASONING_EFFORT`（DeepSeek 只接受 off/high/max），原设计“规划 low”会让所有真实开发任务启动失败。已改为：先按设计发送 desired，若 provider 明确拒绝 effort，则规划重试一次 `off`（归档/建议仍 `off`，若 off 也被拒绝再省略）；只在 `UNSUPPORTED_REASONING_EFFORT` 时重试，不掩盖超时或无效 JSON。新增控制器测试。
+- **仍未打通**：修正后 M2 重试已到 provider，但在该 headless 环境收到 `TRANSPORT DeepSeek API stream from https://api.deepseek.com failed`（M1 同一环境可正常回答；未定位是代理/网络还是 M2 调用差异）。因此真实编码任务仍走 M1 回退并在结束时候选任务被取消，`cog1-dev.sqlite` 有 project/workspace/task 但无 stage/observation/knowledge；**G7 不通过**。
+- **真实 `read` 契约对齐**：读取安装包 `dsh-tool-fs` 源码确认 `read` 参数为 `file_path/offset/limit`，结果 meta 提供 `{lines:[{number,text}], totalLines}`，渲染会按行/字节分页。`material-host.ts` 改为优先读 meta、最多翻 4 页、仍被截断则返回 `truncated: true`；`material-runtime.ts` 把宿主分页截断的文档标为未完成并保留缺口，不会把半份文件当完整材料。`readWorkspaceFileViaHost` 也修正了空 `model.current()` 时回退 `agent.options`。
+- **验证**：`dev-controller` 22 项、`dev-material-runtime` 12 项，`dev-*` 合计 **145 项通过**；系统 Node 通过；既有 `offline` 15 / `sim` 14 / `classify` 4 失败与基线一致。临时 `DSH_HOME` 仅用于本次探针，已删除；未启动桌面 GUI、未改用户 profile。
+- **证据边界**：这是 **npm CLI rc.6 headless** 的真实宿主证据，不等同桌面随包版本；临时 profile 用测试 hook 在 `agent/pre-step` 设置 dev 模式（非用户点击）；真实界面、Continue 按钮、`steer`/`followup` 的桌面时序、真实 `read` 代读与 M2 transport 仍未验收。
+
+---
+
 ## 证据边界
 
 - **v2.1–v3.29**：有逐轮迭代报告（`docs/04-迭代记录/`）、自动化测试基线（`load` 38 / `offline` 330 / `sim` 156）、以及验收与复核文档。确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断。
@@ -256,6 +270,7 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 - **v3.37**：G6 提醒与指标；仅假宿主/合成数据验证，未验证真实 M2.ADVISE、真实冲突时机或真实宿主 `tools/*` 事件；**资料补读未实现**；G7 未完成；既有失败未消失。
 - **v3.38**：G6 显式文件资料接入；仅显式文件 + 假宿主/注入 reader 验证，附件/目录/URL/知识目录未做；真实宿主 `read` 代读与 `tools/*` 事件未验证；G7 未完成；既有失败未消失。
 - **v3.39**：Continue/恢复携带显式文件材料；仍为假宿主/注入 reader 验证，真实宿主 `read` 与材料窗口未验证；附件/目录/URL 未做；G7 未完成；既有失败未消失。
+- **v3.40**：首次 npm CLI headless 真实宿主探针；研究模式真实注入；编码模式暴露并修复 M2 路由与 effort 不支持问题，但 M2 transport 未打通，真实编码任务仍回退，G7 不通过；桌面 GUI 未验收；既有失败未消失。
 - **未验证项**：真实模型复跑、真实浏览器截图、provider 缓存命中均需另行验收，详见 `docs/05-迭代总结/迭代总览.md` 第 5、7 节与 `docs/04-迭代记录/ITERATION-v3.33.md`。
 
 ## 相关文档

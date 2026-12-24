@@ -20,6 +20,8 @@ export interface ReadMaterialResult {
   ok: boolean
   text?: string
   reason?: string
+  /** The host tool returned only a prefix (e.g. its line/byte page cap); never mark complete. */
+  truncated?: boolean
 }
 
 export type ReadMaterialText = (relpath: string, signal?: AbortSignal) => Promise<ReadMaterialResult>
@@ -28,6 +30,7 @@ export interface MaterialSourceDoc {
   path: string
   text?: string
   reason?: string
+  truncated?: boolean
 }
 
 const PATH_LIKE = /[\\/]|\.[A-Za-z0-9]{1,8}$/u
@@ -105,8 +108,9 @@ export function materialDocsFromReads(
     if (docs.length >= 6) break
     const id = `D${docs.length + 1}`
     if (typeof read.text === 'string' && read.text.trim() !== '') {
-      const truncated = read.text.length > maxDocChars
-      const text = truncated ? read.text.slice(0, maxDocChars) : read.text
+      const tooLong = read.text.length > maxDocChars
+      const truncated = read.truncated === true || tooLong
+      const text = tooLong ? read.text.slice(0, maxDocChars) : read.text
       const complete = !truncated
       const blocks = blocksFromText(text)
       docs.push({
@@ -116,7 +120,11 @@ export function materialDocsFromReads(
         // M2 a usable opening plus an unread index; the rest stays on demand.
         initial: blocks.slice(0, 3).map(block => block.id),
       })
-      if (truncated) gaps.push(`${read.path}: 超过 ${maxDocChars} 字，只读取前部`)
+      if (truncated) {
+        gaps.push(read.truncated === true && !tooLong
+          ? `${read.path}: 宿主 read 工具只返回前部分页，未读取的尾部保留缺口`
+          : `${read.path}: 超过 ${maxDocChars} 字，只读取前部`)
+      }
     } else {
       docs.push({
         id, kind: 'file', version: 'unread', complete: false, required: true, blocks: [],
@@ -145,7 +153,7 @@ export async function collectFileMaterials(input: {
     try {
       const result = await input.readText(path, input.signal)
       if (result.ok === true && typeof result.text === 'string' && result.text.trim() !== '') {
-        reads.push({ path, text: result.text })
+        reads.push({ path, text: result.text, ...(result.truncated === true ? { truncated: true } : {}) })
       } else {
         reads.push({ path, reason: result.reason ?? '读取失败或未获授权' })
       }

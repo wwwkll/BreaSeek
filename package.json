@@ -1,6 +1,6 @@
 {
   "name": "@local/cog-1",
-  "version": "3.39.0",
+  "version": "3.40.0",
   "description": "BreaSeek: a DeepSeek Harness plugin that runs a second planner model (M2) alongside the writing model (M1).",
   "license": "PolyForm-Noncommercial-1.0.0",
   "repository": {

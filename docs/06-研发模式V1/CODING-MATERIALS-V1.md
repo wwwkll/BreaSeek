@@ -1,6 +1,6 @@
 # 研发模式 V1 补充需求 · M2 按范围读资料
 
-**纳入 V1；v3.38 仅部分接入显式文件，附件/目录/URL/知识目录尚未接入宿主。** 只在当前会话的研发模式下启用。M2 可以自主决定还需哪一段原文，宿主程序负责限定来源、取数和复核权限。M1 继续负责项目代码调查和修改。普通模式的原有行为保持不变。已实现部分：`material-runtime.ts` 识别用户消息中反引号/`@path` 明确指名的文件，`material-host.ts` 经 `tools.resolve`/`tools.schemas`/`tools.execute` 的 `read` 通道代读，`controller.ts` 通过 `materialWindow` 发放初始原文与一次 `need_materials` 补读，并在 Continue/恢复时重建显式文件材料（中断恢复只在材料完整时注入 `M1.DOCUMENT`）；附件、目录、URL、知识目录与真实宿主验证仍未完成。
+**纳入 V1；v3.38 仅部分接入显式文件，附件/目录/URL/知识目录尚未接入宿主。** 只在当前会话的研发模式下启用。M2 可以自主决定还需哪一段原文，宿主程序负责限定来源、取数和复核权限。M1 继续负责项目代码调查和修改。普通模式的原有行为保持不变。已实现部分：`material-runtime.ts` 识别用户消息中反引号/`@path` 明确指名的文件，`material-host.ts` 经 `tools.resolve`/`tools.schemas`/`tools.execute` 的 `read` 通道代读（按安装包 `dsh-tool-fs` 的 `file_path` + `meta.lines/totalLines` 契约最多翻 4 页，仍被分页截断则标记为未完成并保留缺口），`controller.ts` 通过 `materialWindow` 发放初始原文与一次 `need_materials` 补读，并在 Continue/恢复时重建显式文件材料（中断恢复只在材料完整时注入 `M1.DOCUMENT`）；附件、目录、URL、知识目录与真实宿主验证仍未完成。
 
 **目录**
 

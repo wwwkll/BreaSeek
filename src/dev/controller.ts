@@ -1331,19 +1331,22 @@ export class DevController {
   private async callM2(agent: any, packet: any, signal: AbortSignal | undefined, tid?: string): Promise<any> {
     const startedAt = Date.now()
     const selected = agent?.model?.current?.() ?? {}
-    const provider = this.config.m2Provider !== '' ? this.config.m2Provider : selected?.provider
-    const model = this.config.m2Model !== '' ? this.config.m2Model : selected?.model
+    // `agent.model.current()` can be empty in headless/early turns; the session
+    // options carry the same route and are the same fallback the research path uses.
+    const provider = this.config.m2Provider !== '' ? this.config.m2Provider : (selected?.provider ?? agent?.options?.provider)
+    const model = this.config.m2Model !== '' ? this.config.m2Model : (selected?.model ?? agent?.options?.model)
     if (typeof provider !== 'string' || provider === '' || typeof model !== 'string' || model === '') {
       const unavailable = { ok: false, reason: 'no M2 model route available' }
       this.recordM2(tid, String(packet.op ?? 'unknown'), unavailable, startedAt)
       return unavailable
     }
     // Coding-mode request-level effort: planning asks for light thinking, archive
-    // and advice are explicitly off. Capability is not probed here; a provider
-    // that rejects the option degrades through the normal fallback path.
-    const reasoningEffort = packet.intent === 'light' ? 'low' : 'off'
+    // and advice are explicitly off. A provider may reject an effort (DeepSeek
+    // accepts off/high/max, not low); then degrade once to `off` (or provider
+    // default) instead of turning every coding start into M1 fallback.
+    const desiredEffort = packet.intent === 'light' ? 'low' : 'off'
     try {
-      const outcome = await this.planner.plan({
+      const planOnce = (effort: string | undefined) => this.planner.plan({
         system: packet.system,
         messages: packet.messages,
         provider,
@@ -1353,8 +1356,19 @@ export class DevController {
         op: 'coding-' + packet.op,
         timeoutMs: packet.timeoutMs,
         purpose: 'plan',
-        reasoningEffort,
+        reasoningEffort: effort,
       })
+      const unsupported = (result: any) => result?.ok !== true &&
+        /UNSUPPORTED_REASONING_EFFORT|does not support reasoning effort/i.test(String(result?.reason ?? ''))
+      let outcome = await planOnce(desiredEffort)
+      if (unsupported(outcome)) {
+        // DeepSeek accepts off/high/max but not low: keep the no-thinking intent
+        // for planning instead of falling back to M1 on every start.
+        const fallbackEffort = desiredEffort === 'off' ? undefined : 'off'
+        this.log('coding M2 effort %s rejected by provider; retrying with %s', desiredEffort, fallbackEffort ?? 'provider default')
+        outcome = await planOnce(fallbackEffort)
+        if (unsupported(outcome) && fallbackEffort !== undefined) outcome = await planOnce(undefined)
+      }
       if (outcome?.ok !== true) {
         const failed = { ok: false, reason: String(outcome?.reason ?? 'M2 failed') }
         this.recordM2(tid, String(packet.op ?? 'unknown'), failed, startedAt)
