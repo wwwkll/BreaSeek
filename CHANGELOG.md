@@ -258,6 +258,24 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 
 ---
 
+## v3.41（真实 CLI headless 打通编码模式：M2/M1/复核/交付与显式文件材料）
+
+**根因是 M2 消息 `content` 传了字符串而适配器按 ContentBlock[] 序列化，报错被包装成 TRANSPORT；修复后在真实宿主+真实模型下跑通开发任务与材料任务**（2026-12-24）
+
+- **根因修复（M2 TRANSPORT）**：`Planner.plan` 现在把纯字符串 `message.content` 规范化为 `[{type:'text',text}]`，已是块数组的保持不变；所有 M2 调用（编码、研究、串行）共用同一线协议。真实 CLI headless 中，修复前 `ctx.llm.stream` 的 M2 一律 `TRANSPORT`；修复后 M2 start/review 正常返回。
+- **无 `agent/assistant-stream` 时的文本兜底**：headless/直连驱动不发布该事件，`deliveredAnswer` 为空会让复核误判未交付。新增 `session/event` 监听，从已提交的 `assistant/message` 取最后助手正文，仅在流式观察为空时使用；新增测试。
+- **中止信号**：M2 start/review 与材料代读改用控制器自己的 `turn.abort.signal`，不再依赖可能随 pre-step 结束的 `payload.signal`。
+- **真实材料代读**：真实宿主 `ctx.tools` 在无 batch facade 时是核心 `ToolRuntime.execute({callId,name,arguments,agent,signal})`，返回单个结果；`material-host.ts` 按 `tools.resolve` 是否存在选择 batch 或单次 execute。材料代读成功（`hello.txt`→D1/B1），且 `cog1-material-*` 调用未被计为 M1 证据。
+- **材料派工兼容**：M2.DOCUMENT 要求把条款位置带进派工，现允许 assignment 的 `evidenceIds` 引用 `D*/B*` 材料号；纯材料只读派工返回空 `workspaceIds` 时，程序绑定当前工作区后再校验，避免真实模型因格式细节回退。
+- **真实宿主证据（npm CLI 0.1.0-rc.6 headless，临时 DSH_HOME，临时工作区，test hook 选 dev，非桌面）**：
+  - 只读核实任务：`task=done`、stage `verify:accepted`、报告文本完整、M2 review finish。
+  - 材料任务：`task=done`、stage `investigate:accepted`、`observation` 仅 1 条 M1 `read hello.txt`（程序化材料读未混入）、报告引用 D1。
+  - 研究模式仍注入 COG-1 开篇硬约束并正常回答。
+- **验证**：`dev-controller` 23、`dev-material-runtime` 13、新增 `dev-planner` 2（消息规范化）、`dev-*` 合计 **149 项通过**；系统 Node 与随包 Electron-as-node 均通过；`offline` 15 / `sim` 14 / `classify` 4 失败与基线一致；设计检查 16/16、24/24。临时 DSH_HOME 已删除。
+- **证据边界**：仍是 **npm CLI headless** 而非桌面随包版本；dev 模式由测试 hook 设置，不是 UI 点击；Continue 按钮、重启恢复、真实 `agent/assistant-stream`、知识归档/提醒与真实提速未验收；桌面 G7 仍未通过。
+
+---
+
 ## 证据边界
 
 - **v2.1–v3.29**：有逐轮迭代报告（`docs/04-迭代记录/`）、自动化测试基线（`load` 38 / `offline` 330 / `sim` 156）、以及验收与复核文档。确定性测试只证明控制流、状态机和边界行为，不证明真实模型会给出同样判断。
@@ -271,6 +289,7 @@ Graphviz 把出边固定到同一个端口点，兄弟分支无论间距多大�
 - **v3.38**：G6 显式文件资料接入；仅显式文件 + 假宿主/注入 reader 验证，附件/目录/URL/知识目录未做；真实宿主 `read` 代读与 `tools/*` 事件未验证；G7 未完成；既有失败未消失。
 - **v3.39**：Continue/恢复携带显式文件材料；仍为假宿主/注入 reader 验证，真实宿主 `read` 与材料窗口未验证；附件/目录/URL 未做；G7 未完成；既有失败未消失。
 - **v3.40**：首次 npm CLI headless 真实宿主探针；研究模式真实注入；编码模式暴露并修复 M2 路由与 effort 不支持问题，但 M2 transport 未打通，真实编码任务仍回退，G7 不通过；桌面 GUI 未验收；既有失败未消失。
+- **v3.41**：修 M2 字符串 content 根因后，CLI headless 真实模型下编码任务与显式文件材料任务均 `done`（含 M2 start/review、证据、review finish）；仍为 CLI headless + 测试 hook，不是桌面验收；Continue/重启/真实流事件/知识提醒与提速未验收；G7 仍未通过；既有失败未消失。
 - **未验证项**：真实模型复跑、真实浏览器截图、provider 缓存命中均需另行验收，详见 `docs/05-迭代总结/迭代总览.md` 第 5、7 节与 `docs/04-迭代记录/ITERATION-v3.33.md`。
 
 ## 相关文档

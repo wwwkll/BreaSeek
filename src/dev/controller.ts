@@ -115,6 +115,8 @@ interface DevTurn {
   materialView?: any
   /** Blocks already read in this task, so a later decision does not re-fetch them. */
   materialSeen?: Map<string, Set<string>>
+  /** Last committed assistant text from `session/event`, used when stream frames are absent. */
+  sessionText?: string
 }
 
 interface PendingResume {
@@ -194,6 +196,11 @@ export class DevController {
     this.offs = [
       this.ctx.on('agent/pre-step', async (payload: any, next: () => Promise<any>) => this.onPreStep(payload, next)),
       this.ctx.on('agent/assistant-stream', (payload: any) => this.onStream(payload)),
+      // Headless/direct drivers do not publish `agent/assistant-stream`; the
+      // committed `assistant/message` session event still carries the final text.
+      this.ctx.on('session/event', (session: any, event: any) => {
+        try { this.onSessionEvent(session, event) } catch { /* observation must not break the session */ }
+      }),
       this.ctx.on('tools/pre-execute', async (exec: any, next: () => Promise<any>) => {
         try { await this.onToolAttempt(exec) } catch { /* evidence must not alter policy */ }
         return next()
@@ -610,7 +617,21 @@ export class DevController {
         }
       }
       const data = docs.length > 0 && view !== undefined ? { ...input.baseData, materials: view } : input.baseData
-      allow = docs.length > 0 && view !== undefined ? { ...input.allow, materials: view } : input.allow
+      if (docs.length > 0 && view !== undefined) {
+        // M2.DOCUMENT asks the planner to carry clause locations into the
+        // assignment; accept D*/B* material refs alongside real evidence ids.
+        const materialRefs = (view.docs ?? []).flatMap((doc: any) => [
+          String(doc.id),
+          ...(doc.passages ?? []).map((passage: any) => String(passage.id)),
+          ...(doc.unread ?? []).map((block: any) => String(block.id)),
+        ])
+        allow = {
+          ...input.allow, materials: view,
+          evidenceIds: [...new Set([...(input.allow.evidenceIds ?? []), ...materialRefs])],
+        }
+      } else {
+        allow = input.allow
+      }
       const packet = makeM2(input.event, data, { remainingMs })
       if (packet === null) { outcome = { ok: false, reason: 'planning deadline exhausted' }; reply = undefined; break }
       outcome = await this.callM2(agent, packet, input.signal, turn.task.tid)
@@ -1050,10 +1071,11 @@ export class DevController {
     const planned = await this.planWithMaterials(agent, turn, {
       op: 'review', event, baseData: data, allow: allowBase,
       deadlineMs: this.options.maxReviewMs ?? 3000, docs: materialDocs,
-      epoch: current.epoch, planRev: current.planRev, sid: stage.sid, signal: undefined,
+      epoch: current.epoch, planRev: current.planRev, sid: stage.sid, signal: turn.abort.signal,
     })
     const outcome = planned.outcome
     const reply = planned.reply
+    this.fillWorkspace(reply, workspace.wid)
     turn.materialView = planned.view
     // A real user message arriving during the review takes priority: the stale
     // review result must not advance the task or overwrite that input.
@@ -1131,6 +1153,17 @@ export class DevController {
       return { ok: false, text: '唤醒当前会话失败：' + String((error as Error)?.message ?? error) }
     }
     return { ok: true, text: '继续完成：复核通过并已派发下一阶段。' }
+  }
+
+  /** A material-only answer may need no workspace; bind the current one so M1 keeps its scope. */
+  private fillWorkspace(reply: any, wid: string): void {
+    if (reply === null || typeof reply !== 'object') return
+    for (const key of ['assignment', 'next']) {
+      const assignment = reply[key]
+      if (assignment !== null && typeof assignment === 'object' && Array.isArray(assignment.workspaceIds) && assignment.workspaceIds.length === 0) {
+        assignment.workspaceIds = [wid]
+      }
+    }
   }
 
   /** Build the M1 fallback notice with the remaining list (never an empty message). */
@@ -1225,7 +1258,9 @@ export class DevController {
       return turn
     }
     const shared = this.sharedFor(bound)
-    const materialDocs = await this.collectMaterials(agent, bound.root, [goal, ...pending.map(input => input.body)], payload.signal)
+    // Use the controller's own turn abort signal: the pre-step payload signal can
+    // be scoped to the waterfall and abort M2 calls before the provider answers.
+    const materialDocs = await this.collectMaterials(agent, bound.root, [goal, ...pending.map(input => input.body)], turn.abort.signal)
     turn.materialDocs = materialDocs
     const event = { op: 'start', devMode: true, changed: pending.length > 0, first: !hadStage, init: false }
     const data = {
@@ -1244,10 +1279,11 @@ export class DevController {
     const planned = await this.planWithMaterials(agent, turn, {
       op: 'start', event, baseData: data, allow: allowBase,
       deadlineMs: this.options.maxStartMs ?? 4000, docs: materialDocs,
-      epoch: task.epoch, planRev: task.planRev, sid: 'pending', signal: payload.signal,
+      epoch: task.epoch, planRev: task.planRev, sid: 'pending', signal: turn.abort.signal,
     })
     const outcome = planned.outcome
     let reply: any = planned.reply
+    this.fillWorkspace(reply, bound.wid)
     if (outcome?.ok !== true || reply === undefined || reply.decision === 'need_materials' || !checkReply('start', reply, planned.allow)) {
       turn.fallback = true
       turn.fallbackUsed = true
@@ -1394,6 +1430,28 @@ export class DevController {
     const frame = payload.frame
     if (frame?.turn !== undefined && frame.turn !== undefined && frame.turn !== turn.turn) return
     try { turn.observer.feed(frame, Date.now()) } catch { /* observation must not break M1 */ }
+  }
+
+  /** Capture committed assistant text when the host does not publish stream frames. */
+  private onSessionEvent(session: any, event: any): void {
+    if (event?.type !== 'assistant/message') return
+    const sid = String(session?.id ?? '')
+    for (const turn of this.active.values()) {
+      const sameSession = turn.agent?.session === session || (sid !== '' && String(turn.sessionId) === sid)
+      if (!sameSession) continue
+      const data = event.data ?? {}
+      if (data.turn !== undefined && Number(data.turn) !== Number(turn.turn)) continue
+      const content = data.message?.content
+      if (!Array.isArray(content)) continue
+      const text = content
+        .filter((block: any) => block?.type === 'text' && typeof block.text === 'string')
+        .map((block: any) => block.text as string)
+        .join('')
+        .trim()
+      // Tool-call-only steps have no text; keep the last real text and let the
+      // final assistant message overwrite it.
+      if (text !== '') turn.sessionText = text
+    }
   }
 
   private async onToolAttempt(exec: any): Promise<void> {
@@ -1572,7 +1630,8 @@ export class DevController {
     }
     const store = this.store ?? await this.getStore().catch(() => undefined)
     if (store === undefined) { this.active.delete(agent); return }
-    const text = turn.observer.deliveredAnswer.trim()
+    const streamed = turn.observer.deliveredAnswer.trim()
+    const text = streamed !== '' ? streamed : String(turn.sessionText ?? '').trim()
     const facts = this.captureEvidence(turn)
     const task = store.getTask(turn.task.tid)
     if (task === undefined) { this.active.delete(agent); return }
@@ -1622,7 +1681,7 @@ export class DevController {
       evidenceIds: facts.map(fact => fact.id),
     }
     const goalText = this.goalFor(task.tid, turn.request)
-    const materialDocs = await this.collectMaterials(agent, turn.workspace.root, [goalText, ...pending.map(input => input.body)], payload.signal)
+    const materialDocs = await this.collectMaterials(agent, turn.workspace.root, [goalText, ...pending.map(input => input.body)], turn.abort.signal)
     turn.materialDocs = materialDocs
     const event = { op: 'review', devMode: true, changed: pending.length > 0, final: turn.final, init: false }
     const data = {
@@ -1651,10 +1710,11 @@ export class DevController {
     const planned = await this.planWithMaterials(agent, turn, {
       op: 'review', event, baseData: data, allow: allowBase,
       deadlineMs: this.options.maxReviewMs ?? 3000, docs: materialDocs,
-      epoch: turn.epoch, planRev: turn.planRev, sid: turn.stage.sid, signal: payload.signal,
+      epoch: turn.epoch, planRev: turn.planRev, sid: turn.stage.sid, signal: turn.abort.signal,
     })
     const outcome = planned.outcome
     let reply: any = planned.reply
+    this.fillWorkspace(reply, turn.workspace.wid)
     turn.materialView = planned.view
     const current = store.getTask(task.tid)!
     const sent = {

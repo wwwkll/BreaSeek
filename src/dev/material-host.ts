@@ -54,17 +54,28 @@ export async function readWorkspaceFileViaHost(
     }
     const supportsOffset = properties.offset?.type === 'number' || properties.offset?.type === 'integer'
     const supportsLimit = properties.limit?.type === 'number' || properties.limit?.type === 'integer'
+    // Two host facades exist: a batch executor (resolve/schemas/execute with
+    // `calls`) and the core ToolRuntime (`execute({callId,name,arguments,...})`
+    // returning one ToolExecutionResult). Pick the batch path only when the
+    // facade exposes `resolve`; otherwise call the core API directly.
+    const batchCapable = typeof tools.resolve === 'function'
+    const abort = signal ?? new AbortController().signal
     const calls = async (offset: number): Promise<{ result: any } | { reason: string }> => {
       const args: Record<string, unknown> = { [argName]: relpath }
       if (supportsOffset || required.includes('offset')) args.offset = offset
       if (required.includes('limit')) args.limit = 2000
       const callId = `cog1-material-${globalThis.crypto.randomUUID()}`
       signal?.throwIfAborted()
-      const batch = await tools.execute({
-        agent, signal, toolSet,
-        calls: [{ type: 'tool-call', id: callId, name: 'read', arguments: JSON.stringify(args) }],
-      })
-      const result = batch?.results?.find((entry: any) => entry?.callId === callId)?.result
+      let result: any
+      if (batchCapable) {
+        const batch = await tools.execute({
+          agent, signal, toolSet,
+          calls: [{ type: 'tool-call', id: callId, name: 'read', arguments: JSON.stringify(args) }],
+        })
+        result = batch?.results?.find((entry: any) => entry?.callId === callId)?.result
+      } else {
+        result = await tools.execute({ callId, name: 'read', arguments: args, agent, signal: abort })
+      }
       if (result === undefined) return { reason: 'executor returned no correlated read result' }
       if (result?.isError === true) return { reason: 'read tool rejected the request' }
       return { result }

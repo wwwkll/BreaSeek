@@ -284,11 +284,19 @@ export class Planner {
       const reason = abortReason()
       return fail(reason, classifyPlanFailure({ message: reason, timedOut, aborted: !timedOut }))
     }
+    // Provider adapters serialize `content` as ContentBlock[]; the coding-mode
+    // prompts (and some older callers) pass a plain string. Normalizing here
+    // keeps every M2 route on the same wire contract instead of surfacing a
+    // misleading TRANSPORT failure from inside the adapter.
+    const plannerMessages = (Array.isArray(request.messages) ? request.messages : []).map((message: any) => {
+      if (message === null || typeof message !== 'object' || typeof message.content !== 'string') return message
+      return { ...message, content: message.content === '' ? [] : [{ type: 'text', text: message.content }] }
+    })
     const options: Record<string, unknown> = {
       provider: request.provider,
       model: request.model,
       system: request.system,
-      messages: request.messages,
+      messages: plannerMessages,
       temperature: this.config.m2Temperature,
       signal: controller.signal,
       sessionId: request.sessionId,
